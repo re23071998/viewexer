@@ -70,6 +70,13 @@ target_compile_definitions(viewexer PRIVATE
 
 if(MSVC)
     target_compile_options(viewexer PRIVATE /W4 /utf-8 /permissive-)
+    target_link_options(viewexer PRIVATE
+        /DELAYLOAD:OpenColorIO_2_6.dll
+        /DELAYLOAD:OpenEXR-3_5.dll
+        /DELAYLOAD:Iex-3_5.dll
+        /DELAYLOAD:tiff.dll
+        /DELAYLOAD:libwebp.dll
+    )
 endif()
 
 target_link_libraries(viewexer PRIVATE
@@ -78,6 +85,7 @@ target_link_libraries(viewexer PRIVATE
     WebP::webp
     OpenEXR::OpenEXR
     OpenColorIO::OpenColorIO
+    delayimp
     d3d11
     dxgi
     d3dcompiler

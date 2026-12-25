@@ -58,12 +58,6 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
         return false;
     }
 
-    if (color_mgr_.init()) {
-        ocio_display_ = color_mgr_.default_display();
-        ocio_view_ = color_mgr_.default_view();
-        ocio_input_space_ = color_mgr_.default_linear_space();
-    }
-
     HudCallbacks hcb{};
     hcb.on_minimize = [this]() { window_.minimize(); };
     hcb.on_toggle_maximize = [this]() { window_.toggle_maximize(); };
@@ -204,27 +198,47 @@ void App::cycle_layer(int delta) {
     set_active_layer(next);
 }
 
+bool App::ensure_color_manager() {
+    if (color_mgr_.is_ready()) return true;
+    if (ocio_attempted_init_) return false;
+    ocio_attempted_init_ = true;
+    if (color_mgr_.init()) {
+        ocio_display_ = color_mgr_.default_display();
+        ocio_view_ = color_mgr_.default_view();
+        ocio_input_space_ = color_mgr_.default_linear_space();
+        return true;
+    }
+    return false;
+}
+
 void App::apply_auto_color_routing() {
-    if (!image_ || !color_mgr_.is_ready()) {
+    if (!image_) {
         ocio_enabled_ = false;
         renderer_.clear_ocio_shader();
         return;
     }
 
     const bool is_data = image_->is_layer_data(active_layer_);
-    ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
-
-    // Float/HDR non-data images route through OCIO by default; 8-bit & data layers bypass by default.
-    ocio_enabled_ = image_->is_float && !is_data;
-    if (ocio_enabled_) {
-        rebuild_ocio_shader();
-    } else {
+    // Only load OpenColorIO on demand for float/HDR non-data images (keeps idle & 8-bit RAM low).
+    if (!image_->is_float || is_data) {
+        ocio_enabled_ = false;
         renderer_.clear_ocio_shader();
+        return;
     }
+
+    if (!ensure_color_manager()) {
+        ocio_enabled_ = false;
+        renderer_.clear_ocio_shader();
+        return;
+    }
+
+    ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+    ocio_enabled_ = true;
+    rebuild_ocio_shader();
 }
 
 void App::rebuild_ocio_shader() {
-    if (!ocio_enabled_ || !color_mgr_.is_ready()) {
+    if (!ocio_enabled_ || !ensure_color_manager()) {
         renderer_.clear_ocio_shader();
         return;
     }
@@ -236,7 +250,10 @@ void App::rebuild_ocio_shader() {
 }
 
 void App::cycle_ocio_view(int delta) {
-    if (!color_mgr_.is_ready()) return;
+    if (!ensure_color_manager()) return;
+    if (ocio_input_space_.empty() && image_) {
+        ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+    }
     auto views = color_mgr_.views_for_display(ocio_display_);
     if (views.empty()) return;
 
@@ -256,7 +273,7 @@ void App::cycle_ocio_view(int delta) {
 }
 
 void App::cycle_ocio_input_space(int delta) {
-    if (!color_mgr_.is_ready()) return;
+    if (!ensure_color_manager()) return;
     const auto& spaces = color_mgr_.color_spaces();
     if (spaces.empty()) return;
 
@@ -527,9 +544,10 @@ void App::on_key_down(UINT vk, int mods) {
     case 'O':
         if (shift) {
             cycle_ocio_input_space(1);
-        } else if (color_mgr_.is_ready()) {
+        } else if (ensure_color_manager()) {
             ocio_enabled_ = !ocio_enabled_;
             if (ocio_enabled_) {
+                if (image_) ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
                 rebuild_ocio_shader();
                 show_toast("OCIO: ON (" + ocio_input_space_ + " -> " + ocio_view_ + ")");
             } else {

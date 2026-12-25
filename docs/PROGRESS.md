@@ -56,3 +56,4 @@
   - `XYZ_dispCalibrated_mid0_raw.1001.exr` (16384×16384 EXR 32F/PIZ 1-ch, 914 MB): **900 ms**, 1,024 MiB RAM/VRAM (`R32_FLOAT`), auto-routed to `Raw`.
   - `XYZ_dispMultiChannel_mid50_lin_srgb.1001.exr` (16384×16384 EXR 32F/PIZ 3-ch, 1.84 GB): **2.69 s**, 4,096 MiB CPU RAM / 2,048 MiB GPU (`RGBA16F`), GUI smoke-tested cleanly.
   - `XYZ_utility_lin_srgb.1001.exr` (8192×8192 EXR 16F/PIZ, 176 MB): **306 ms**, 512 MiB RAM/VRAM, auto-routed to `Raw`.
+- Added lazy `ColorManager` initialization (`App::ensure_color_manager()`) and MSVC `/DELAYLOAD` for `OpenColorIO_2_6.dll`, `OpenEXR-3_5.dll`, `Iex-3_5.dll`, `tiff.dll`, and `libwebp.dll`; verified zero heavy codec/OCIO DLLs are loaded while idle or viewing standard PNG/JPG images.

@@ -134,10 +134,10 @@ bool ColorManager::init() {
     };
 
     default_linear_space_ = find_first_valid({
-        OCIO::ROLE_SCENE_LINEAR, "ACEScg", "Linear Rec.709 (sRGB)", "lin_srgb", "Linear"
+        "scene_linear", "ACEScg", "Linear Rec.709 (sRGB)", "lin_srgb", "Linear"
     });
     default_srgb_space_ = find_first_valid({
-        "sRGB - Texture", "sRGB Encoded Rec.709 (sRGB)", OCIO::ROLE_TEXTURE_PAINT, "sRGB", OCIO::ROLE_DEFAULT
+        "sRGB - Texture", "sRGB Encoded Rec.709 (sRGB)", "texture_paint", "sRGB", "default"
     });
 
     ready_ = !default_display_.empty() && !default_view_.empty() && !default_linear_space_.empty();
@@ -178,7 +178,7 @@ std::string ColorManager::resolve_auto_input_space(const ImageData& img) const {
 
         if (has("_raw") || has(".raw") || has("disp") || has("normal") || has("_nrm") ||
             has("rough") || has("metal") || has("utility") || has("height") || has("bump") || has("mask")) {
-            if (auto s = try_space({"Raw", OCIO::ROLE_DATA}); !s.empty()) return s;
+            if (auto s = try_space({"Raw", "data"}); !s.empty()) return s;
         }
         if (has("lin_srgb") || has("linear_srgb") || has("lin_rec709") || has("linear_rec709") || has("rec709")) {
             if (auto s = try_space({"scene-linear Rec.709-sRGB", "Linear Rec.709 (sRGB)", "Utility - Linear - sRGB", "lin_srgb"}); !s.empty()) {

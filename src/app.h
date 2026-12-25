@@ -30,6 +30,7 @@ private:
 
     void set_active_layer(size_t index);
     void cycle_layer(int delta);
+    bool ensure_color_manager();
     void apply_auto_color_routing();
     void rebuild_ocio_shader();
     void cycle_ocio_view(int delta);
@@ -65,6 +66,7 @@ private:
 
     size_t active_layer_ = 0;
 
+    bool ocio_attempted_init_ = false;
     bool ocio_enabled_ = false;
     std::string ocio_input_space_;
     std::string ocio_display_;
