@@ -1,0 +1,58 @@
+# viewexer — Implementation Progress
+
+## Status Overview
+
+| Milestone | Status | Summary |
+|---|---|---|
+| **M1 — Core DX11 Viewer + mpv/BUI Shell** | Done | Borderless Win32+DX11 viewer, BUI OSC + mpv hover buttons, standard decoders, folder nav |
+| **M2 — EXR & Texture Inspector** | Done | Multithreaded OpenEXR 16F/32F multi-layer loader, native `RGBA16F` GPU path, cursor linear/display pixel inspector, `I` stats HUD |
+| **M3 — OpenColorIO GPU Pipeline** | Done | Auto-detected Maya 2026 OCIO config (`Maya_2022_update1_default`), filename/header auto-routing, HLSL DX11 + `D3DReflect` LUT binding & shader cache |
+| **M4 — Speed & Polish (Engine)** | Done | Bounded 512 MiB async `idx ± 1` preloader, 8K EXR ~312 ms multithreaded decode |
+| **UI Refinement** | Next | Finalize HUD layout/controls once UI direction is chosen |
+
+---
+
+## Completed Engine & Viewer Checklist
+
+### Milestone 1 — Core DX11 Shell
+- [x] Architecture & plan documented ([PLAN.md](PLAN.md))
+- [x] CMake + `CMakePresets.json` + `vcpkg.json` (`stb`, `tiff`, `libwebp`, `openexr`, `opencolorio`)
+- [x] Lean `BUI` (`bui::kit`) subproject integrated (`third_party/bui`)
+- [x] Borderless Win32 window (`WM_NCHITTEST` resize/drag, `autofit-larger=90%x90%`, drag-and-drop)
+- [x] Direct3D 11 renderer (`R8G8B8A8_UNORM`, `R16G16B16A16_FLOAT`, `R32G32B32A32_FLOAT`, mipmaps, auto-nearest at ≥400%, exposure/channel/checkerboard/dither HLSL)
+
+### Milestone 2 — OpenEXR & Texture Inspection
+- [x] OpenEXR 3.5.5 multi-part & multi-layer loader (`Imf::MultiPartInputFile`, Unicode `IStream`, multithreaded via `Imf::setGlobalThreadCount`)
+- [x] Native 16-bit half-float (`RGBA16F` / `DXGI_FORMAT_R16G16B16A16_FLOAT`) storage & GPU upload (50% RAM/VRAM savings on 8K 16F EXRs)
+- [x] Layer switching (`Tab` / `PgUp` / `PgDn`) and automatic data-layer detection (`normal`, `depth`, `roughness`, `cryptomatte`, `disp`, `utility`, etc.)
+- [x] `I` stats overlay + cursor raw linear & OCIO display pixel inspector
+
+### Milestone 3 — OpenColorIO GPU Pipeline
+- [x] OpenColorIO 2.6.0 integration (`ColorManager`)
+- [x] Config priority: `$OCIO` env var → installed Autodesk Maya OCIO config (`Maya2022-default/config.ocio`) → built-in ACES CG fallback
+- [x] Smart color-space auto-routing from VFX filename tokens (`_lin_srgb`, `_acescg`, `_raw`, `disp`, `normal`, `utility`, etc.) & EXR chromaticity headers
+- [x] Dynamic `GPU_LANGUAGE_HLSL_DX11` shader generation + `D3DReflect` 1D/2D/3D LUT texture binding + pipeline caching
+- [x] Hotkeys: `O` (toggle OCIO), `Shift+O` (cycle input space), `V` / `Shift+V` (cycle view)
+
+### Milestone 4 — Async Preloader
+- [x] `ImagePreloader`: background worker thread prefetching `idx ± 1` with 512 MiB LRU/keep-set RAM cap
+
+---
+
+## Benchmarks & Verification Log
+
+### 2026-12-25
+- Built `openexr@3.5.5` and `opencolorio@2.6.0` via `vcpkg` manifest mode and compiled `viewexer.exe` + `viewexer_engine_test.exe` with zero warnings.
+- Verified auto-detection of Maya 2026 OCIO config (`C:\Program Files\Autodesk\Maya2026\resources\OCIO-configs\Maya2022-default\config.ocio` → `Maya_2022_update1_default`, default `sRGB` / `ACES 1.0 SDR-video`).
+- Benchmarked read-only on real 8K TexturingXYZ VFace EXRs (`D:\3D\textures\human\face\texturingxyz_vface_31\01_head\maps\8k`):
+  - `XYZ_albedo_lin_srgb.1001.exr` (8192×8192 EXR 16F/PIZ, 138 MB): **312.4 ms**, **512 MiB** RAM, auto-routed to `scene-linear Rec.709-sRGB` → `sRGB / ACES 1.0 SDR-video`, OCIO HLSL compiled cleanly.
+  - `XYZ_dispCalibrated_mid0_raw.1001.exr` (8192×8192 EXR 16F/PIZ, 132 MB): **320.2 ms**, **512 MiB** RAM, auto-routed to `Raw`.
+  - `XYZ_utility_lin_srgb.1001.exr` (4096×4096 EXR 16F/PIZ, 48 MB): **87.8 ms**, **128 MiB** RAM, auto-routed to `Raw`.
+- Smoke-tested `viewexer.exe` launching and closing cleanly on the 8K `XYZ_albedo_lin_srgb.1001.exr`.
+- Stress-tested read-only on 16K TexturingXYZ VFace EXRs (`D:\3D\textures\human\face\texturingxyz_vface_31\01_head\maps`) and added two major 16K optimizations:
+  - Native 1-channel `R32_FLOAT` / `R16_FLOAT` storage & DX11 upload (cutting 16K 1-ch 32F displacement from 4,096 MiB / 2.1s → **1,024 MiB / 900 ms**).
+  - Automatic `RGBA16F` GPU upload fallback when 16K `RGBA32F` exceeds DX11's 2 GiB single-resource limit (keeping full `float32` in CPU RAM for exact pixel inspection).
+  - `XYZ_albedo_lin_srgb.1001.exr` (16384×16384 EXR 16F/PIZ, 462 MB): **1.09 s**, 2,048 MiB RAM/VRAM, auto-routed to `scene-linear Rec.709-sRGB`.
+  - `XYZ_dispCalibrated_mid0_raw.1001.exr` (16384×16384 EXR 32F/PIZ 1-ch, 914 MB): **900 ms**, 1,024 MiB RAM/VRAM (`R32_FLOAT`), auto-routed to `Raw`.
+  - `XYZ_dispMultiChannel_mid50_lin_srgb.1001.exr` (16384×16384 EXR 32F/PIZ 3-ch, 1.84 GB): **2.69 s**, 4,096 MiB CPU RAM / 2,048 MiB GPU (`RGBA16F`), GUI smoke-tested cleanly.
+  - `XYZ_utility_lin_srgb.1001.exr` (8192×8192 EXR 16F/PIZ, 176 MB): **306 ms**, 512 MiB RAM/VRAM, auto-routed to `Raw`.

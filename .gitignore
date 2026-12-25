@@ -1,0 +1,13 @@
+build/
+out/
+vcpkg_installed/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.exe
+*.dll
+*.lib
+third_party/bui/
