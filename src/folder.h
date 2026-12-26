@@ -14,6 +14,9 @@ public:
     size_t current_index() const { return index_; }
     const std::filesystem::path& current_path() const;
 
+    bool has_next() const { return !files_.empty() && index_ + 1 < files_.size(); }
+    bool has_prev() const { return !files_.empty() && index_ > 0; }
+
     std::filesystem::path peek_next() const;
     std::filesystem::path peek_prev() const;
 

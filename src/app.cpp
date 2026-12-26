@@ -200,6 +200,7 @@ void App::load_current_folder_image(bool autofit) {
     }
     fit_to_window();
 
+    hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
     window_.set_title(image_->path.filename().wstring() + L" - viewexer");
     window_.request_redraw();
 
@@ -809,17 +810,17 @@ std::vector<HudMetaSection> App::build_info_sections() const {
     } else {
         view_sec.rows.push_back({"Color", "Direct (sRGB)"});
     }
-    {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.0f%%%s", zoom_ * 100.0f, fitted_ ? " (Fit)" : "");
-        view_sec.rows.push_back({"Zoom", buf});
-    }
+    view_sec.rows.push_back({"Channel", channel_name(channel_)});
     if (image_->is_float || std::fabs(exposure_) > 1e-4f) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%+.2f EV", exposure_);
         view_sec.rows.push_back({"Exposure", buf});
     }
-    view_sec.rows.push_back({"Channel", channel_name(channel_)});
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.0f%%%s", zoom_ * 100.0f, fitted_ ? " (Fit)" : "");
+        view_sec.rows.push_back({"Zoom", buf});
+    }
     sections.push_back(std::move(view_sec));
 
     return sections;

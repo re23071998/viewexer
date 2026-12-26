@@ -56,24 +56,24 @@ const std::filesystem::path& FolderNavigator::current_path() const {
 }
 
 std::filesystem::path FolderNavigator::peek_next() const {
-    if (files_.size() <= 1) return {};
-    return files_[(index_ + 1) % files_.size()];
+    if (!has_next()) return {};
+    return files_[index_ + 1];
 }
 
 std::filesystem::path FolderNavigator::peek_prev() const {
-    if (files_.size() <= 1) return {};
-    return files_[(index_ == 0) ? (files_.size() - 1) : (index_ - 1)];
+    if (!has_prev()) return {};
+    return files_[index_ - 1];
 }
 
 bool FolderNavigator::step_next() {
-    if (files_.size() <= 1) return false;
-    index_ = (index_ + 1) % files_.size();
+    if (!has_next()) return false;
+    ++index_;
     return true;
 }
 
 bool FolderNavigator::step_prev() {
-    if (files_.size() <= 1) return false;
-    index_ = (index_ == 0) ? (files_.size() - 1) : (index_ - 1);
+    if (!has_prev()) return false;
+    --index_;
     return true;
 }
 

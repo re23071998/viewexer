@@ -108,6 +108,19 @@ public:
     static constexpr int bottom_bar_height() { return kBarH; }
     bool is_bottom_bar_visible() const { return bottom_visible_; }
 
+    void set_nav_availability(bool can_prev, bool can_next) {
+        can_prev_ = can_prev;
+        can_next_ = can_next;
+        if (!can_prev_) {
+            left_visible_ = false;
+            if (hovered_side_btn_ == SideBtn::Prev) hovered_side_btn_ = SideBtn::None;
+        }
+        if (!can_next_) {
+            right_visible_ = false;
+            if (hovered_side_btn_ == SideBtn::Next) hovered_side_btn_ = SideBtn::None;
+        }
+    }
+
     int tooltip_wait_ms() const;
     bool update_tooltip_timer();
 
@@ -179,6 +192,8 @@ private:
 
     bool top_visible_ = false;
     TopBtn hovered_top_btn_ = TopBtn::None;
+    bool can_prev_ = false;
+    bool can_next_ = false;
     bool left_visible_ = false;
     bool right_visible_ = false;
     SideBtn hovered_side_btn_ = SideBtn::None;

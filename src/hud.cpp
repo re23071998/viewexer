@@ -133,7 +133,26 @@ void draw_centered_text(BuiRaster* raster, float rx, float ry, float rw, float r
             ty = target_top - static_cast<float>(ink_top) + static_cast<float>(ascent);
         }
     }
-    const float tx = rx + (rw - tw) * 0.5f + x_offset;
+    float tx = rx + (rw - tw) * 0.5f + x_offset;
+    int rmw = 0, rmh = 0, rox = 0, rascent = 0;
+    const uint8_t* rmask = BUI_text_run_mask(run, &rmw, &rmh, &rox, &rascent);
+    if (rmask && rmw > 0 && rmh > 0) {
+        int ink_left = rmw, ink_right = -1;
+        for (int y = 0; y < rmh; ++y) {
+            const uint8_t* row = rmask + y * rmw;
+            for (int x = 0; x < rmw; ++x) {
+                if (row[x] > 16) {
+                    if (x < ink_left) ink_left = x;
+                    if (x > ink_right) ink_right = x;
+                }
+            }
+        }
+        if (ink_right >= ink_left) {
+            const float ink_w = static_cast<float>(ink_right - ink_left + 1);
+            const float target_left = std::floor(rx + (rw - ink_w) * 0.5f);
+            tx = target_left - static_cast<float>(ink_left) + static_cast<float>(rox) + x_offset;
+        }
+    }
     BUI_raster_text_run(raster, tx, ty, run, col);
 }
 
@@ -180,10 +199,10 @@ HudOverlay::RectI HudOverlay::compute_side_button(SideBtn btn, int win_w, int wi
 }
 
 HudOverlay::SideBtn HudOverlay::hit_test_side_buttons(int x, int y, int win_w, int win_h) const {
-    if (left_visible_ && compute_side_button(SideBtn::Prev, win_w, win_h).contains(x, y)) {
+    if (can_prev_ && left_visible_ && compute_side_button(SideBtn::Prev, win_w, win_h).contains(x, y)) {
         return SideBtn::Prev;
     }
-    if (right_visible_ && compute_side_button(SideBtn::Next, win_w, win_h).contains(x, y)) {
+    if (can_next_ && right_visible_ && compute_side_button(SideBtn::Next, win_w, win_h).contains(x, y)) {
         return SideBtn::Next;
     }
     return SideBtn::None;
@@ -297,8 +316,8 @@ void HudOverlay::on_mouse_move(int x, int y, int win_w, int win_h, int /*mods*/)
                                  ocio_list_rect_.w > 0 && ocio_list_rect_.contains(x, y);
     const bool over_hist = hist_open_ && hist_panel_rect_.w > 0 && hist_panel_rect_.contains(x, y);
     const bool over_ocio = (ocio_open_ && ocio_panel_rect_.w > 0 && ocio_panel_rect_.contains(x, y)) || over_ocio_popup;
-    left_visible_ = !info_open_ && in_side_y && (x >= 0 && x <= side_trigger);
-    right_visible_ = !over_hist && !over_ocio && in_side_y && (x >= win_w - side_trigger && x <= win_w);
+    left_visible_ = can_prev_ && !info_open_ && in_side_y && (x >= 0 && x <= side_trigger);
+    right_visible_ = can_next_ && !over_hist && !over_ocio && in_side_y && (x >= win_w - side_trigger && x <= win_w);
     hovered_side_btn_ = hit_test_side_buttons(x, y, win_w, win_h);
 
     hovered_info_close_ = !over_ocio_popup && info_open_ && info_close_rect_.w > 0 && info_close_rect_.contains(x, y);
@@ -679,8 +698,8 @@ void HudOverlay::draw_side_buttons(int win_w, int win_h) {
         }
     };
 
-    draw_nav_pill(SideBtn::Prev, left_visible_, false);
-    draw_nav_pill(SideBtn::Next, right_visible_, true);
+    draw_nav_pill(SideBtn::Prev, can_prev_ && left_visible_, false);
+    draw_nav_pill(SideBtn::Next, can_next_ && right_visible_, true);
 }
 
 void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state) {
@@ -728,11 +747,11 @@ void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state
                       static_cast<float>(panel_w), static_cast<float>(panel_h),
                       8.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
 
-    // Header: Image Info + close button
+    // Header: Details + close button
     BUI_raster_set_clip(raster_, panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
     BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
     BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
-                    static_cast<float>(panel_y) + 25.0f, "Image Info", 10, 13.5f, white);
+                    static_cast<float>(panel_y) + 25.0f, "Details", 7, 13.5f, white);
 
     constexpr int kCloseSz = 24;
     info_close_rect_ = {panel_x + panel_w - kPadX - kCloseSz + 4, panel_y + (kHeaderH - kCloseSz) / 2, kCloseSz, kCloseSz};
@@ -1033,7 +1052,7 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
 
     // ON / OFF toggle pill in header
     {
-        constexpr int kTogW = 38;
+        constexpr int kTogW = 39;
         constexpr int kTogH = 20;
         ocio_toggle_rect_ = {ocio_close_rect_.x - 8 - kTogW, panel_y + (kHeaderH - kTogH) / 2, kTogW, kTogH};
         const bool on = state.ocio.enabled;
@@ -1055,12 +1074,13 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
                           4.0f, BUI_CORNER_ALL, tog_bg, tog_bg, tog_out, 1.0f, nullptr);
         const char* tlbl = on ? "ON" : "OFF";
         const int tlen = on ? 2 : 3;
-        float tw = 0.0f;
-        BUI_text_measure(nullptr, BUI_FONT_BOLD, 10.5f, tlbl, tlen, &tw);
-        BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
         const float tcol[4] = {1.0f, 1.0f, 1.0f, on ? 0.96f : 0.62f};
-        BUI_raster_text(raster_, ocio_toggle_rect_.x + (kTogW - tw) * 0.5f,
-                        ocio_toggle_rect_.y + kTogH * 0.5f + 3.5f, tlbl, tlen, 10.5f, tcol);
+        draw_centered_text(raster_,
+                           static_cast<float>(ocio_toggle_rect_.x),
+                           static_cast<float>(ocio_toggle_rect_.y),
+                           static_cast<float>(ocio_toggle_rect_.w),
+                           static_cast<float>(ocio_toggle_rect_.h),
+                           tlbl, tlen, BUI_FONT_BOLD, 10.5f, tcol);
     }
 
     BUI_raster_fill_rect(raster_, static_cast<float>(panel_x + 1),
@@ -1619,7 +1639,7 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
     } else if (state.has_image && hovered_ocio_item_ >= 0) {
         return;
     } else if (state.has_image && hovered_info_close_ && info_close_rect_.w > 0) {
-        text = "Close Image Info";
+        text = "Close Details";
         anchor = info_close_rect_;
     } else if (state.has_image && hovered_hist_close_ && hist_close_rect_.w > 0) {
         text = "Close Histogram";
@@ -1638,7 +1658,7 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
         const auto L = compute_bottom_layout(win_w, win_h);
         switch (hovered_bottom_btn_) {
         case BottomBtn::Filename:
-            text = "Image Info (I)";
+            text = "Details (I)";
             anchor = filename_btn_rect_;
             break;
         case BottomBtn::Ocio:
