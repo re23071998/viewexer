@@ -62,11 +62,17 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     hcb.on_minimize = [this]() { window_.minimize(); };
     hcb.on_toggle_maximize = [this]() { window_.toggle_maximize(); };
     hcb.on_close = [this]() { window_.close(); };
+    hcb.on_prev_image = [this]() {
+        if (folder_.step_prev()) load_current_folder_image(false);
+    };
+    hcb.on_next_image = [this]() {
+        if (folder_.step_next()) load_current_folder_image(false);
+    };
+    hcb.on_toggle_fullscreen = [this]() {
+        window_.toggle_fullscreen();
+        window_.request_redraw();
+    };
     hcb.on_channel_change = [this](ChannelMode m) { set_channel(m); };
-    hcb.on_exposure_change = [this](float ev) { set_exposure(ev); };
-    hcb.on_fit = [this]() { fit_to_window(); show_toast("Fit"); };
-    hcb.on_actual_size = [this]() { set_actual_size(); show_toast("100%"); };
-    hcb.on_request_redraw = [this]() { window_.request_redraw(); };
     hud_.init(std::move(hcb));
 
     if (initial_file && !initial_file->empty()) {
@@ -680,39 +686,15 @@ void App::on_key_down(UINT vk, int mods) {
 }
 
 void App::render_frame() {
-    float toast_alpha = 0.0f;
-    if (toast_active_) {
-        const float elapsed = std::chrono::duration<float>(
-            std::chrono::steady_clock::now() - toast_start_).count();
-        if (elapsed < 1.0f) {
-            toast_alpha = 1.0f;
-        } else if (elapsed < 1.35f) {
-            toast_alpha = 1.0f - (elapsed - 1.0f) / 0.35f;
-        } else {
-            toast_active_ = false;
-            toast_alpha = 0.0f;
-        }
-    }
+    toast_active_ = false;
 
     HudViewState hs{};
     hs.has_image = image_ != nullptr;
+    hs.is_fullscreen = window_.is_fullscreen();
     if (image_) {
         hs.filename = path_to_utf8(image_->path.filename());
-        hs.format_name = image_->format_name;
-        hs.img_w = image_->width;
-        hs.img_h = image_->height;
     }
-    hs.folder_index = folder_.current_index();
-    hs.folder_count = folder_.count();
-    hs.zoom = zoom_;
-    hs.exposure = exposure_;
     hs.channel = channel_;
-    hs.toast_text = toast_text_;
-    hs.toast_alpha = toast_alpha;
-    hs.show_stats = show_stats_;
-    if (show_stats_) {
-        hs.stats_lines = build_stats_lines();
-    }
 
     const bool draw_hud = hud_.has_visible_content(hs);
     if (draw_hud && hud_.render(window_.width(), window_.height(), hs)) {

@@ -68,3 +68,4 @@
   - **Animated `.webp` & `.gif`** (`WebPAnimDecoder` + `stbi_load_gif_from_memory`, in-place DX11 texture frame updates, `Space` play/pause, `.` / `,` frame stepping)
   - **`.svg`** (vector rasterization via bundled `nanosvg`, crisp ≥1024px scaling for small icons, capped at 4096px)
 - Precompiled the 3 base HLSL shaders (`src/shaders/quad_vs.hlsl`, `image_ps.hlsl`, `hud_ps.hlsl`) at build time via Windows SDK `fxc` and added `/DELAYLOAD:d3dcompiler_47.dll` so `d3dcompiler_47.dll` only loads when OpenColorIO compiles a dynamic shader.
+- Replaced HUD with a clean mpv-style hover bottom overlay (left: Prev/Next buttons + filename; right: Blender viewport-shading style `RGB|R|G|B|A` segmented switch + space + Fullscreen button) alongside the top-right 40×30 hover window buttons; removed previous BUI OSC widgets, toasts, and stats box.

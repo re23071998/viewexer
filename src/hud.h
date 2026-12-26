@@ -5,11 +5,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <vector>
 
 struct BuiRaster;
-struct BKContext;
-struct BKNode;
 
 namespace viewexer {
 
@@ -17,29 +14,17 @@ struct HudCallbacks {
     std::function<void()> on_minimize;
     std::function<void()> on_toggle_maximize;
     std::function<void()> on_close;
+    std::function<void()> on_prev_image;
+    std::function<void()> on_next_image;
+    std::function<void()> on_toggle_fullscreen;
     std::function<void(ChannelMode)> on_channel_change;
-    std::function<void(float)> on_exposure_change;
-    std::function<void()> on_fit;
-    std::function<void()> on_actual_size;
-    std::function<void()> on_request_redraw;
 };
 
 struct HudViewState {
     bool has_image = false;
+    bool is_fullscreen = false;
     std::string filename;
-    std::string format_name;
-    int img_w = 0;
-    int img_h = 0;
-    size_t folder_index = 0;
-    size_t folder_count = 0;
-    float zoom = 1.0f;
-    float exposure = 0.0f;
     ChannelMode channel = ChannelMode::RGB;
-    std::string toast_text;
-    float toast_alpha = 0.0f;
-
-    bool show_stats = false;
-    std::vector<std::string> stats_lines;
 };
 
 class HudOverlay {
@@ -66,49 +51,58 @@ public:
 
 private:
     enum class TopBtn { None, Min, Max, Close };
+    enum class BottomBtn {
+        None,
+        Prev,
+        Next,
+        ChRGB,
+        ChR,
+        ChG,
+        ChB,
+        ChA,
+        Fullscreen,
+    };
 
-    static void host_request(void* data);
-    static void host_emit(void* data, BKNode* node, int kind, void* ref, double a, double b);
+    struct RectI {
+        int x = 0, y = 0, w = 0, h = 0;
+        bool contains(int px, int py) const {
+            return px >= x && px < x + w && py >= y && py < y + h;
+        }
+    };
+
+    struct BottomLayout {
+        RectI bar;
+        RectI prev_btn;
+        RectI next_btn;
+        RectI filename_area;
+        RectI ch_group;
+        RectI ch_btns[5]; // RGB, R, G, B, A
+        RectI fs_btn;
+    };
 
     TopBtn hit_test_top_buttons(int x, int y, int win_w) const;
+    BottomLayout compute_bottom_layout(int win_w, int win_h) const;
+    BottomBtn hit_test_bottom_buttons(int x, int y, int win_w, int win_h) const;
+
     void draw_top_buttons(int win_w);
-    void draw_toast(const HudViewState& state);
-    void draw_stats(const HudViewState& state);
-    void draw_empty_prompt(int win_w, int win_h);
-    void composite_osc(int win_w, int win_h);
+    void draw_bottom_bar(int win_w, int win_h, const HudViewState& state);
 
     HudCallbacks cb_;
-
     BuiRaster* raster_ = nullptr;
-    BuiRaster* osc_raster_ = nullptr;
-    BKContext* bk_ctx_ = nullptr;
-
-    BKNode* osc_root_ = nullptr;
-    BKNode* lbl_info_ = nullptr;
-    BKNode* btn_rgb_ = nullptr;
-    BKNode* btn_r_ = nullptr;
-    BKNode* btn_g_ = nullptr;
-    BKNode* btn_b_ = nullptr;
-    BKNode* btn_a_ = nullptr;
-    BKNode* num_ev_ = nullptr;
-    BKNode* btn_fit_ = nullptr;
-    BKNode* btn_100_ = nullptr;
 
     int width_ = 0;
     int height_ = 0;
 
     bool top_visible_ = false;
     TopBtn hovered_top_btn_ = TopBtn::None;
-    bool osc_visible_ = false;
-    bool osc_dragging_ = false;
-    bool dirty_ = true;
-    bool updating_widgets_ = false;
+    bool bottom_visible_ = false;
+    BottomBtn hovered_bottom_btn_ = BottomBtn::None;
 
     static constexpr int kBtnW = 40;
     static constexpr int kBtnH = 30;
     static constexpr int kTopTriggerH = 60;
-    static constexpr int kOscH = 40;
-    static constexpr int kOscTriggerH = 56;
+    static constexpr int kBarH = 44;
+    static constexpr int kBottomTriggerH = 64;
 };
 
 } // namespace viewexer
