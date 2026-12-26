@@ -31,11 +31,15 @@ std::wstring ImagePreloader::normalize_key(const std::filesystem::path& p) {
     return s;
 }
 
-std::shared_ptr<const ImageData> ImagePreloader::try_get(const std::filesystem::path& path) {
+std::shared_ptr<const ImageData> ImagePreloader::try_get(const std::filesystem::path& path,
+                                                         bool require_full_res) {
     const std::wstring key = normalize_key(path);
     std::lock_guard<std::mutex> lock(mtx_);
     auto it = cache_.find(key);
     if (it != cache_.end()) {
+        if (require_full_res && it->second.image && it->second.image->is_downscaled) {
+            return nullptr;
+        }
         it->second.last_used = ++clock_;
         return it->second.image;
     }
@@ -73,22 +77,27 @@ CachedImage ImagePreloader::get_or_load(const std::filesystem::path& path) {
 
 std::shared_ptr<const ImageData> ImagePreloader::request_load(const std::filesystem::path& path,
                                                               uint64_t generation,
+                                                              int max_dim,
                                                               LoadCallback on_complete) {
     const std::wstring key = normalize_key(path);
+    const bool want_full = (max_dim <= 0);
     std::lock_guard<std::mutex> lock(mtx_);
 
     auto it = cache_.find(key);
     if (it != cache_.end()) {
-        it->second.last_used = ++clock_;
-        return it->second.image;
+        if (!want_full || (it->second.image && !it->second.image->is_downscaled)) {
+            it->second.last_used = ++clock_;
+            return it->second.image;
+        }
     }
 
     if (on_complete) {
         waiters_[key].push_back({generation, std::move(on_complete)});
     }
 
-    // If a worker is already decoding this exact file, don't queue a duplicate decode!
-    if (in_flight_.find(key) != in_flight_.end()) {
+    // If a worker is already decoding this exact file, attach unless we specifically need full-res
+    // and the in-flight decode might be downscaled.
+    if (!want_full && in_flight_.find(key) != in_flight_.end()) {
         return nullptr;
     }
 
@@ -97,6 +106,7 @@ std::shared_ptr<const ImageData> ImagePreloader::request_load(const std::filesys
         if (qit->key == key) {
             QueueItem item = std::move(*qit);
             item.high_priority = true;
+            if (want_full) item.max_dim = 0;
             queue_.erase(qit);
             queue_.push_front(std::move(item));
             cv_.notify_one();
@@ -104,13 +114,14 @@ std::shared_ptr<const ImageData> ImagePreloader::request_load(const std::filesys
         }
     }
 
-    queue_.push_front(QueueItem{path, key, true});
+    queue_.push_front(QueueItem{path, key, max_dim, true});
     cv_.notify_one();
     return nullptr;
 }
 
 void ImagePreloader::prefetch(const std::vector<std::filesystem::path>& targets,
-                              const std::vector<std::filesystem::path>& keep_paths) {
+                              const std::vector<std::filesystem::path>& keep_paths,
+                              int max_dim) {
     std::lock_guard<std::mutex> lock(mtx_);
     keep_keys_.clear();
     keep_keys_.reserve(keep_paths.size());
@@ -144,7 +155,7 @@ void ImagePreloader::prefetch(const std::vector<std::filesystem::path>& targets,
             }
         }
         if (!already_queued) {
-            queue_.push_back(QueueItem{t, k, false});
+            queue_.push_back(QueueItem{t, k, max_dim, false});
         }
     }
 
@@ -205,13 +216,17 @@ void ImagePreloader::worker_loop() {
             item = std::move(queue_.front());
             queue_.pop_front();
 
-            if (cache_.find(item.key) != cache_.end() || in_flight_.find(item.key) != in_flight_.end()) {
+            const bool want_full = (item.max_dim <= 0);
+            auto cit = cache_.find(item.key);
+            const bool already_good = (cit != cache_.end()) &&
+                (!want_full || (cit->second.image && !cit->second.image->is_downscaled));
+            if (already_good || (!want_full && in_flight_.find(item.key) != in_flight_.end())) {
                 continue;
             }
             in_flight_.insert(item.key);
         }
 
-        LoadResult res = load_image_file(item.path);
+        LoadResult res = load_image_file(item.path, item.max_dim);
         std::shared_ptr<const ImageData> sp;
         std::string err;
         if (res.image) {

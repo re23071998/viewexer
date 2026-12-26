@@ -16,7 +16,10 @@ struct LoadResult {
     std::string error;
 };
 
-LoadResult load_image_file(const std::filesystem::path& path);
+// Loads an image file. If `max_dim > 0` for large everyday PNG/JPEG stills, streams and
+// downscales via WIC directly to fit within `max_dim` (setting `is_downscaled = true` and
+// preserving original `source_width`/`source_height`) for low RAM and fast browsing.
+LoadResult load_image_file(const std::filesystem::path& path, int max_dim = 0);
 
 // Reads an existing Windows Shell cached thumbnail (SIIGBF_INCACHEONLY — zero disk writes).
 // Returns std::nullopt immediately if no cached thumbnail exists.

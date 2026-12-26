@@ -879,6 +879,110 @@ LoadResult load_png_wuffs(const std::filesystem::path& path, const std::vector<u
     return res;
 }
 
+LoadResult load_wic_scaled_file(const std::filesystem::path& path, uint64_t file_size,
+                                int max_dim, const char* fmt_label) {
+    LoadResult res;
+    ComScope com(COINIT_MULTITHREADED);
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        res.error = "WIC factory unavailable";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) {
+        res.error = "WIC file decode failed";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) {
+        res.error = "WIC GetFrame failed";
+        return res;
+    }
+
+    UINT src_w = 0, src_h = 0;
+    frame->GetSize(&src_w, &src_h);
+    if (src_w == 0 || src_h == 0) {
+        res.error = "Invalid WIC dimensions";
+        return res;
+    }
+
+    UINT dst_w = src_w;
+    UINT dst_h = src_h;
+    bool downscaled = false;
+    if (max_dim > 0 && static_cast<int>(std::max(src_w, src_h)) > max_dim) {
+        const double scale = static_cast<double>(max_dim) / static_cast<double>(std::max(src_w, src_h));
+        dst_w = std::max(1u, static_cast<UINT>(std::llround(src_w * scale)));
+        dst_h = std::max(1u, static_cast<UINT>(std::llround(src_h * scale)));
+        downscaled = (dst_w < src_w || dst_h < src_h);
+    }
+
+    WICPixelFormatGUID src_pf{};
+    int bit_depth = 8;
+    int src_ch = 4;
+    bool has_alpha = true;
+    if (SUCCEEDED(frame->GetPixelFormat(&src_pf))) {
+        if (src_pf == GUID_WICPixelFormat48bppRGB || src_pf == GUID_WICPixelFormat64bppRGBA ||
+            src_pf == GUID_WICPixelFormat64bppBGRA || src_pf == GUID_WICPixelFormat16bppGray) {
+            bit_depth = 16;
+        }
+        if (src_pf == GUID_WICPixelFormat24bppRGB || src_pf == GUID_WICPixelFormat24bppBGR ||
+            src_pf == GUID_WICPixelFormat48bppRGB) {
+            src_ch = 3;
+            has_alpha = false;
+        } else if (src_pf == GUID_WICPixelFormat8bppGray || src_pf == GUID_WICPixelFormat16bppGray) {
+            src_ch = 1;
+            has_alpha = false;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapSource> source = frame;
+    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+    if (downscaled) {
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(frame.Get(), dst_w, dst_h, WICBitmapInterpolationModeFant))) {
+            res.error = "WIC scaler failed";
+            return res;
+        }
+        source = scaler;
+    }
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        res.error = "WIC format convert failed";
+        return res;
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = static_cast<int>(dst_w);
+    img.height = static_cast<int>(dst_h);
+    img.source_width = static_cast<int>(src_w);
+    img.source_height = static_cast<int>(src_h);
+    img.is_downscaled = downscaled;
+    img.source_channels = src_ch;
+    img.bit_depth = bit_depth;
+    img.has_alpha = has_alpha;
+    img.file_size = file_size;
+    img.format_name = fmt_label;
+    img.u8_rgba.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
+    hr = converter->CopyPixels(nullptr, dst_w * 4, static_cast<UINT>(img.u8_rgba.size()), img.u8_rgba.data());
+    if (FAILED(hr)) {
+        res.error = "WIC CopyPixels failed";
+        return res;
+    }
+    res.image = std::move(img);
+    return res;
+}
+
 LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<uint8_t>& bytes, const char* fmt_label) {
     LoadResult res;
     ComScope com(COINIT_MULTITHREADED);
@@ -1566,7 +1670,7 @@ bool is_supported_image_extension(std::wstring_view ext) {
            lower == L".ppm" || lower == L".pgm" || lower == L".pnm";
 }
 
-LoadResult load_image_file(const std::filesystem::path& path) {
+LoadResult load_image_file(const std::filesystem::path& path, int max_dim) {
     LoadResult res;
     std::error_code ec;
     const auto file_size = std::filesystem::file_size(path, ec);
@@ -1576,6 +1680,17 @@ LoadResult load_image_file(const std::filesystem::path& path) {
     }
 
     const std::wstring ext = to_lower_w(path.extension().wstring());
+
+    // Windows Photos-style streaming viewport-scaled decode for everyday PNG/JPEG stills:
+    // avoids allocating full 14 MB file buffers and 33+ MB 4K pixel buffers until zoomed in.
+    if (max_dim > 0 && (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".jfif")) {
+        const char* label = (ext == L".png") ? "PNG" : "JPEG";
+        res = load_wic_scaled_file(path, file_size, max_dim, label);
+        if (res.image) {
+            extract_exif_from_file(path, res.image->exif, res.image->dpi_x, res.image->dpi_y);
+            return res;
+        }
+    }
 
     if (ext == L".exr") {
         return load_exr(path, file_size);

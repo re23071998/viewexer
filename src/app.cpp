@@ -289,17 +289,22 @@ void App::open_file_dialog() {
     }
 }
 
+int App::viewport_decode_max_dim() const {
+    return std::clamp(std::max(window_.width(), window_.height()), 1280, 2560);
+}
+
 void App::load_current_folder_image(bool autofit) {
     const auto& path = folder_.current_path();
     if (path.empty()) return;
 
     const uint64_t gen = ++load_generation_;
     pending_autofit_ = autofit;
+    full_res_requested_ = false;
     hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
 
     // Fast path: already decoded in preloader cache -> instant 0 ms swap!
     if (auto cached = preloader_.try_get(path)) {
-        apply_loaded_image(std::move(cached), autofit, false);
+        apply_loaded_image(std::move(cached), autofit, false, false);
         schedule_adjacent_prefetch();
         return;
     }
@@ -317,7 +322,7 @@ void App::load_current_folder_image(bool autofit) {
     if (!is_ocio_texture) {
         if (auto thumb = load_cached_shell_thumbnail(path, 1024)) {
             auto preview = std::make_shared<ImageData>(std::move(*thumb));
-            apply_loaded_image(std::move(preview), false, true);
+            apply_loaded_image(std::move(preview), false, true, false);
         } else {
             window_.set_title(path.filename().wstring() + L" - viewexer");
         }
@@ -325,13 +330,15 @@ void App::load_current_folder_image(bool autofit) {
         window_.set_title(path.filename().wstring() + L" - viewexer");
     }
 
-    // Queue high-priority async decode (deduplicates if a worker is already decoding it).
-    auto immediate = preloader_.request_load(path, gen, [this](uint64_t g, CachedImage res) {
+    // Queue high-priority async decode (viewport-scaled for large PNG/JPEG stills).
+    const int max_dim = viewport_decode_max_dim();
+    auto immediate = preloader_.request_load(path, gen, max_dim, [this](uint64_t g, CachedImage res) {
         {
             std::lock_guard<std::mutex> lock(async_mtx_);
             if (g >= ready_generation_) {
                 ready_generation_ = g;
                 ready_result_ = std::move(res);
+                ready_preserve_view_ = false;
                 has_ready_result_ = true;
             }
         }
@@ -339,16 +346,47 @@ void App::load_current_folder_image(bool autofit) {
     });
 
     if (immediate) {
-        apply_loaded_image(std::move(immediate), autofit, false);
+        apply_loaded_image(std::move(immediate), autofit, false, false);
     }
 
     schedule_adjacent_prefetch();
 }
 
-void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit, bool is_preview) {
+void App::maybe_upgrade_full_res() {
+    if (!image_ || is_showing_preview_ || !image_->is_downscaled || full_res_requested_) return;
+    if (static_cast<float>(image_->orig_width()) * zoom_ <= static_cast<float>(image_->width) * 1.05f) {
+        return;
+    }
+
+    full_res_requested_ = true;
+    const uint64_t gen = load_generation_;
+    const auto path = image_->path;
+    auto immediate = preloader_.request_load(path, gen, 0, [this](uint64_t g, CachedImage res) {
+        {
+            std::lock_guard<std::mutex> lock(async_mtx_);
+            if (g >= ready_generation_) {
+                ready_generation_ = g;
+                ready_result_ = std::move(res);
+                ready_preserve_view_ = true;
+                has_ready_result_ = true;
+            }
+        }
+        window_.post_async_ready();
+    });
+
+    if (immediate) {
+        apply_loaded_image(std::move(immediate), false, false, true);
+    }
+}
+
+void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
+                             bool is_preview, bool preserve_view) {
     if (!img) return;
     image_ = std::move(img);
     is_showing_preview_ = is_preview;
+    if (!is_preview && !image_->is_downscaled) {
+        full_res_requested_ = false;
+    }
     active_layer_ = 0;
     anim_frame_ = 0;
     anim_paused_ = false;
@@ -365,16 +403,20 @@ void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
     }
 
     (void)autofit;
-    if (!is_preview && follow_image_size_ && image_->width > 0 && image_->height > 0) {
-        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
-        window_.set_locked_aspect(aspect);
-        const int target_h = std::max(200, window_.height());
-        const int target_w = std::max(1, static_cast<int>(std::round(static_cast<float>(target_h) * aspect)));
-        window_.fit_to_aspect_size(target_w, target_h, aspect);
-    } else if (!is_preview) {
-        window_.set_locked_aspect(0.0f);
+    if (!preserve_view) {
+        const int ow = image_->orig_width();
+        const int oh = image_->orig_height();
+        if (!is_preview && follow_image_size_ && ow > 0 && oh > 0) {
+            const float aspect = static_cast<float>(ow) / static_cast<float>(oh);
+            window_.set_locked_aspect(aspect);
+            const int target_h = std::max(200, window_.height());
+            const int target_w = std::max(1, static_cast<int>(std::round(static_cast<float>(target_h) * aspect)));
+            window_.fit_to_aspect_size(target_w, target_h, aspect);
+        } else if (!is_preview) {
+            window_.set_locked_aspect(0.0f);
+        }
+        fit_to_window();
     }
-    fit_to_window();
 
     hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
     window_.set_title(image_->path.filename().wstring() + L" - viewexer");
@@ -384,11 +426,13 @@ void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
 void App::on_async_ready() {
     uint64_t gen = 0;
     CachedImage res;
+    bool preserve_view = false;
     {
         std::lock_guard<std::mutex> lock(async_mtx_);
         if (!has_ready_result_) return;
         gen = ready_generation_;
         res = std::move(ready_result_);
+        preserve_view = ready_preserve_view_;
         has_ready_result_ = false;
     }
 
@@ -401,17 +445,15 @@ void App::on_async_ready() {
         return;
     }
 
-    apply_loaded_image(std::move(res.image), pending_autofit_, false);
+    apply_loaded_image(std::move(res.image), pending_autofit_, false, preserve_view);
 }
 
 void App::schedule_adjacent_prefetch() {
     if (folder_.count() <= 1) return;
     if (folder_.has_ocio_files()) {
-        // Keep RAM flat and avoid HDD seek contention in VFX/texture folders;
-        // still drop any stale cached entries from earlier folders.
         const auto& cur = folder_.current_path();
         preloader_.prefetch({}, cur.empty() ? std::vector<std::filesystem::path>{}
-                                            : std::vector<std::filesystem::path>{cur});
+                                            : std::vector<std::filesystem::path>{cur}, 0);
         return;
     }
     std::vector<std::filesystem::path> targets;
@@ -429,7 +471,7 @@ void App::schedule_adjacent_prefetch() {
             keep.push_back(p);
         }
     }
-    preloader_.prefetch(targets, keep);
+    preloader_.prefetch(targets, keep, viewport_decode_max_dim());
 }
 
 void App::set_active_layer(size_t index) {
@@ -651,34 +693,38 @@ void App::cycle_ocio_input_space(int delta) {
 
 void App::fit_to_window() {
     if (!image_) return;
-    const float sx = static_cast<float>(window_.width()) / static_cast<float>(image_->width);
-    const float sy = static_cast<float>(window_.height()) / static_cast<float>(image_->height);
+    const float sx = static_cast<float>(window_.width()) / static_cast<float>(image_->orig_width());
+    const float sy = static_cast<float>(window_.height()) / static_cast<float>(image_->orig_height());
     zoom_ = std::min(sx, sy);
     pan_x_ = 0.0f;
     pan_y_ = 0.0f;
     fitted_ = true;
+    maybe_upgrade_full_res();
     window_.request_redraw();
 }
 
 void App::set_actual_size() {
     if (!image_) return;
+    const int ow = image_->orig_width();
+    const int oh = image_->orig_height();
     if (follow_image_size_ && !window_.is_fullscreen() && !window_.is_maximized() &&
-        image_->width > 0 && image_->height > 0) {
-        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+        ow > 0 && oh > 0) {
+        const float aspect = static_cast<float>(ow) / static_cast<float>(oh);
         fitted_ = false;
-        window_.fit_to_aspect_size(image_->width, image_->height, aspect);
+        window_.fit_to_aspect_size(ow, oh, aspect);
     }
     zoom_ = 1.0f;
     pan_x_ = 0.0f;
     pan_y_ = 0.0f;
     fitted_ = false;
+    maybe_upgrade_full_res();
     window_.request_redraw();
 }
 
 void App::fit_window_to_image() {
     if (!image_ || zoom_ <= 0.0f) return;
-    const int target_w = static_cast<int>(std::round(image_->width * zoom_));
-    const int target_h = static_cast<int>(std::round(image_->height * zoom_));
+    const int target_w = static_cast<int>(std::round(image_->orig_width() * zoom_));
+    const int target_h = static_cast<int>(std::round(image_->orig_height() * zoom_));
     const float preserved_zoom = zoom_;
     const bool was_fitted = fitted_;
     fitted_ = false;
@@ -695,11 +741,13 @@ void App::fit_window_to_image() {
 void App::toggle_follow_image_size() {
     follow_image_size_ = !follow_image_size_;
     window_.save_bool_setting(L"FollowImageSize", follow_image_size_);
-    if (follow_image_size_ && image_ && image_->width > 0 && image_->height > 0 && zoom_ > 0.0f) {
-        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+    const int ow = image_ ? image_->orig_width() : 0;
+    const int oh = image_ ? image_->orig_height() : 0;
+    if (follow_image_size_ && image_ && ow > 0 && oh > 0 && zoom_ > 0.0f) {
+        const float aspect = static_cast<float>(ow) / static_cast<float>(oh);
         window_.set_locked_aspect(aspect);
-        const int target_w = static_cast<int>(std::round(image_->width * zoom_));
-        const int target_h = static_cast<int>(std::round(image_->height * zoom_));
+        const int target_w = static_cast<int>(std::round(ow * zoom_));
+        const int target_h = static_cast<int>(std::round(oh * zoom_));
         const float preserved_zoom = zoom_;
         fitted_ = false;
         const bool exact_fit = window_.fit_to_aspect_size(target_w, target_h, aspect);
@@ -719,12 +767,14 @@ void App::zoom_at(int cursor_x, int cursor_y, float factor) {
     if (!image_) return;
     const float old_zoom = zoom_;
     const float new_zoom = std::clamp(old_zoom * factor, 0.02f, 64.0f);
+    const int ow = image_->orig_width();
+    const int oh = image_->orig_height();
 
     if (follow_image_size_ && !window_.is_fullscreen() && !window_.is_maximized() &&
-        image_->width > 0 && image_->height > 0) {
-        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
-        const int target_w = static_cast<int>(std::round(image_->width * new_zoom));
-        const int target_h = static_cast<int>(std::round(image_->height * new_zoom));
+        ow > 0 && oh > 0) {
+        const float aspect = static_cast<float>(ow) / static_cast<float>(oh);
+        const int target_w = static_cast<int>(std::round(ow * new_zoom));
+        const int target_h = static_cast<int>(std::round(oh * new_zoom));
         const bool was_fitted = fitted_;
         fitted_ = false;
         if (window_.fit_to_aspect_size(target_w, target_h, aspect)) {
@@ -732,6 +782,7 @@ void App::zoom_at(int cursor_x, int cursor_y, float factor) {
             pan_x_ = 0.0f;
             pan_y_ = 0.0f;
             fitted_ = true;
+            maybe_upgrade_full_res();
             window_.request_redraw();
             return;
         }
@@ -746,6 +797,7 @@ void App::zoom_at(int cursor_x, int cursor_y, float factor) {
         pan_y_ = cy - (cy - pan_y_) * ratio;
         zoom_ = new_zoom;
         fitted_ = false;
+        maybe_upgrade_full_res();
         window_.request_redraw();
         return;
     }
@@ -757,6 +809,7 @@ void App::zoom_at(int cursor_x, int cursor_y, float factor) {
     pan_y_ = cy - (cy - pan_y_) * ratio;
     zoom_ = new_zoom;
     fitted_ = false;
+    maybe_upgrade_full_res();
     window_.request_redraw();
 }
 
@@ -783,15 +836,18 @@ void App::show_toast(const std::string& text) {
 
 bool App::screen_to_image(int sx, int sy, int& out_ix, int& out_iy) const {
     if (!image_ || zoom_ <= 0.0f) return false;
+    const int ow = image_->orig_width();
+    const int oh = image_->orig_height();
+    if (ow <= 0 || oh <= 0) return false;
     const float cx = window_.width() * 0.5f + pan_x_;
     const float cy = window_.height() * 0.5f + pan_y_;
-    const float img_left = cx - (image_->width * zoom_) * 0.5f;
-    const float img_top = cy - (image_->height * zoom_) * 0.5f;
-    const int ix = static_cast<int>(std::floor((sx - img_left) / zoom_));
-    const int iy = static_cast<int>(std::floor((sy - img_top) / zoom_));
-    if (ix < 0 || iy < 0 || ix >= image_->width || iy >= image_->height) return false;
-    out_ix = ix;
-    out_iy = iy;
+    const float img_left = cx - (ow * zoom_) * 0.5f;
+    const float img_top = cy - (oh * zoom_) * 0.5f;
+    const float fx = (sx - img_left) / (ow * zoom_);
+    const float fy = (sy - img_top) / (oh * zoom_);
+    if (fx < 0.0f || fy < 0.0f || fx >= 1.0f || fy >= 1.0f) return false;
+    out_ix = std::clamp(static_cast<int>(std::floor(fx * image_->width)), 0, image_->width - 1);
+    out_iy = std::clamp(static_cast<int>(std::floor(fy * image_->height)), 0, image_->height - 1);
     return true;
 }
 
@@ -807,7 +863,7 @@ std::vector<std::string> App::build_stats_lines() const {
     lines.emplace_back(buf);
 
     std::snprintf(buf, sizeof(buf), "Image:  %dx%d  %s%s%s  (%d-bit, %d ch)",
-                  image_->width, image_->height,
+                  image_->orig_width(), image_->orig_height(),
                   image_->format_name.c_str(),
                   image_->compression_name.empty() ? "" : " / ",
                   image_->compression_name.c_str(),
@@ -932,12 +988,14 @@ std::vector<HudMetaSection> App::build_info_sections() const {
         img_sec.rows.push_back({"Format", fmt});
     }
     {
+        const int ow = image_->orig_width();
+        const int oh = image_->orig_height();
         char buf[64];
-        const double mp = (static_cast<double>(image_->width) * image_->height) / 1'000'000.0;
+        const double mp = (static_cast<double>(ow) * oh) / 1'000'000.0;
         if (mp >= 0.1) {
-            std::snprintf(buf, sizeof(buf), "%d x %d (%.1f MP)", image_->width, image_->height, mp);
+            std::snprintf(buf, sizeof(buf), "%d x %d (%.1f MP)", ow, oh, mp);
         } else {
-            std::snprintf(buf, sizeof(buf), "%d x %d", image_->width, image_->height);
+            std::snprintf(buf, sizeof(buf), "%d x %d", ow, oh);
         }
         img_sec.rows.push_back({"Dimensions", buf});
     }
@@ -950,16 +1008,18 @@ std::vector<HudMetaSection> App::build_info_sections() const {
         }
         img_sec.rows.push_back({"Resolution", buf});
     }
-    if (image_->width > 0 && image_->height > 0) {
-        const int g = std::gcd(image_->width, image_->height);
-        const int rw = image_->width / g;
-        const int rh = image_->height / g;
+    if (image_->orig_width() > 0 && image_->orig_height() > 0) {
+        const int ow = image_->orig_width();
+        const int oh = image_->orig_height();
+        const int g = std::gcd(ow, oh);
+        const int rw = ow / g;
+        const int rh = oh / g;
         char buf[32];
         if (rw <= 32 && rh <= 32) {
             std::snprintf(buf, sizeof(buf), "%d:%d", rw, rh);
         } else {
             std::snprintf(buf, sizeof(buf), "%.2f:1",
-                          static_cast<double>(image_->width) / static_cast<double>(image_->height));
+                          static_cast<double>(ow) / static_cast<double>(oh));
         }
         img_sec.rows.push_back({"Aspect", buf});
     }
@@ -1152,6 +1212,7 @@ void App::on_resize(int w, int h) {
     if (fitted_ && image_) {
         fit_to_window();
     } else {
+        maybe_upgrade_full_res();
         window_.request_redraw();
     }
 }
@@ -1196,8 +1257,8 @@ void App::on_lbutton_down(int x, int y, int mods) {
     const bool in_bottom_drag = hud_.is_bottom_bar_visible() &&
                                 (y >= window_.height() - HudOverlay::bottom_bar_height());
     const bool follow_fits = follow_image_size_ &&
-                             image_->width * zoom_ <= window_.width() + 1.0f &&
-                             image_->height * zoom_ <= window_.height() + 1.0f;
+                             image_->orig_width() * zoom_ <= window_.width() + 1.0f &&
+                             image_->orig_height() * zoom_ <= window_.height() + 1.0f;
     if (in_top_drag || in_bottom_drag || follow_fits) {
         window_.begin_drag_move();
         return;
@@ -1401,8 +1462,8 @@ void App::render_frame() {
         if (const auto* layer = image_->get_layer(active_layer_)) {
             hs.bit_depth = layer->is_half ? 16 : 32;
         }
-        hs.img_width = image_->width;
-        hs.img_height = image_->height;
+        hs.img_width = image_->orig_width();
+        hs.img_height = image_->orig_height();
         hs.file_size = image_->file_size;
         if (hud_.is_info_open()) {
             hs.info_sections = build_info_sections();
@@ -1438,8 +1499,8 @@ void App::render_frame() {
     rp.win_w = window_.width();
     rp.win_h = window_.height();
     if (image_) {
-        rp.img_w = image_->width;
-        rp.img_h = image_->height;
+        rp.img_w = image_->orig_width();
+        rp.img_h = image_->orig_height();
         rp.is_float_image = image_->is_float;
         rp.is_data_layer = image_->is_layer_data(active_layer_);
     }

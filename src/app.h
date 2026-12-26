@@ -29,8 +29,11 @@ private:
     bool open_path(const std::filesystem::path& path, bool autofit, bool prefer_fileshelf = false);
     void open_file_dialog();
     void load_current_folder_image(bool autofit);
-    void apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit, bool is_preview);
+    void apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
+                            bool is_preview, bool preserve_view = false);
     void on_async_ready();
+    int viewport_decode_max_dim() const;
+    void maybe_upgrade_full_res();
     void schedule_adjacent_prefetch();
 
     void set_active_layer(size_t index);
@@ -83,6 +86,8 @@ private:
     int nav_dir_ = 1;
     bool pending_autofit_ = false;
     bool is_showing_preview_ = false;
+    bool full_res_requested_ = false;
+    bool ready_preserve_view_ = false;
     std::mutex async_mtx_;
     uint64_t ready_generation_ = 0;
     CachedImage ready_result_{};

@@ -69,8 +69,11 @@ struct ExifData {
 
 struct ImageData {
     std::filesystem::path path;
-    int width = 0;
-    int height = 0;
+    int width = 0;          // Decoded pixel buffer width
+    int height = 0;         // Decoded pixel buffer height
+    int source_width = 0;   // Original width (equals width unless downscaled)
+    int source_height = 0;  // Original height (equals height unless downscaled)
+    bool is_downscaled = false;
     int dpi_x = 0;
     int dpi_y = 0;
     int source_channels = 0;
@@ -92,6 +95,9 @@ struct ImageData {
 
     // Float / HDR / multi-layer EXR images populate `layers` (1+ layers of RGBA16F/32F).
     std::vector<ImageLayer> layers;
+
+    int orig_width() const { return source_width > 0 ? source_width : width; }
+    int orig_height() const { return source_height > 0 ? source_height : height; }
 
     bool is_animated() const { return frames.size() > 1; }
     size_t frame_count() const { return is_animated() ? frames.size() : 1; }
