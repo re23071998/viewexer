@@ -125,3 +125,6 @@
   - Unpremultiplied `resvg_render` output to straight `RGBA8` for clean anti-aliased edges and drop shadows against the checkerboard/solid alpha backdrop.
   - Verified on `D:\Desktop\test.svg` (clipped lens zoom + drop shadows render cleanly) and confirmed `resvg.dll` is **not** loaded when opening non-SVG images.
   - Defaulted transparency backdrop to the solid canvas background (no checkerboard) for all transparent formats (SVG, PNG, WebP, EXR, etc.); press `T` anytime to cycle to MidGray, White, or Checkerboard.
+- **Streaming `image-rs/image-png` Decoder for All PNG & APNG Files (`crates/png_capi/`, `CMakeLists.txt`, `src/loader.cpp`, `.gitignore`)**:
+  - Added a lean Rust C-ABI crate (`crates/png_capi`, `png v0.18.1` + `fdeflate`, delay-loaded `viewexer_png.dll`) handling all `.png` and `.apng` files via `BufReader<File>` streaming (zero full-file `std::vector` copy) with Wuffs AVX2 → WIC → `stb_image` fallback.
+  - Added streaming row-by-row area-average downscaling (`png::Reader::next_row()`) when `max_dim > 0`, keeping Fit-mode memory flat (`69.0 MB steady / 69.0 MB peak` on 8K PNG; `93.7 MB steady` on 4K `D:\Desktop` navigation) while decoding full-res 8K PNGs ~7.6% faster than Wuffs AVX2 (`509 ms` vs `551 ms`) and adding full APNG frame compositing.

@@ -57,6 +57,16 @@ else()
     set(VIEWEXER_HAS_RESVG FALSE)
 endif()
 
+# --- image-rs/image-png C-API (fast streaming PNG + APNG decoder) ---
+set(IMAGE_PNG_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crates/png_capi/include")
+set(IMAGE_PNG_LIB "${CMAKE_CURRENT_SOURCE_DIR}/crates/png_capi/target/release/viewexer_png.dll.lib")
+set(IMAGE_PNG_DLL "${CMAKE_CURRENT_SOURCE_DIR}/crates/png_capi/target/release/viewexer_png.dll")
+if(EXISTS "${IMAGE_PNG_LIB}" AND EXISTS "${IMAGE_PNG_DLL}")
+    set(VIEWEXER_HAS_IMAGE_PNG TRUE)
+else()
+    set(VIEWEXER_HAS_IMAGE_PNG FALSE)
+endif()
+
 # --- Precompile base HLSL shaders with fxc (avoids loading d3dcompiler_47.dll at startup) ---
 find_program(FXC_EXE fxc REQUIRED)
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
@@ -163,6 +173,17 @@ if(VIEWEXER_HAS_RESVG)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer>/resvg.dll"
     )
 endif()
+if(VIEWEXER_HAS_IMAGE_PNG)
+    target_include_directories(viewexer PRIVATE "${IMAGE_PNG_INCLUDE_DIR}")
+    target_compile_definitions(viewexer PRIVATE VIEWEXER_HAS_IMAGE_PNG=1)
+    target_link_libraries(viewexer PRIVATE "${IMAGE_PNG_LIB}")
+    if(MSVC)
+        target_link_options(viewexer PRIVATE /DELAYLOAD:viewexer_png.dll)
+    endif()
+    add_custom_command(TARGET viewexer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${IMAGE_PNG_DLL}" "$<TARGET_FILE_DIR:viewexer>/viewexer_png.dll"
+    )
+endif()
 
 # --- Engine verification test (EXR multi-layer + OCIO HLSL + Preloader) ---
 add_executable(viewexer_engine_test
@@ -206,5 +227,13 @@ if(VIEWEXER_HAS_RESVG)
     target_link_libraries(viewexer_engine_test PRIVATE "${RESVG_LIB}")
     add_custom_command(TARGET viewexer_engine_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/resvg.dll"
+    )
+endif()
+if(VIEWEXER_HAS_IMAGE_PNG)
+    target_include_directories(viewexer_engine_test PRIVATE "${IMAGE_PNG_INCLUDE_DIR}")
+    target_compile_definitions(viewexer_engine_test PRIVATE VIEWEXER_HAS_IMAGE_PNG=1)
+    target_link_libraries(viewexer_engine_test PRIVATE "${IMAGE_PNG_LIB}")
+    add_custom_command(TARGET viewexer_engine_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${IMAGE_PNG_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/viewexer_png.dll"
     )
 endif()

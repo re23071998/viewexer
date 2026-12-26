@@ -4,6 +4,9 @@
 #include <stb_image.h>
 
 #include "png_wuffs.h"
+#ifdef VIEWEXER_HAS_IMAGE_PNG
+#include <viewexer_png.h>
+#endif
 #include <tiffio.h>
 #include <jpeglib.h>
 #include <webp/decode.h>
@@ -853,6 +856,74 @@ LoadResult load_jpeg_turbo(const std::filesystem::path& path, const std::vector<
     res.image = std::move(img);
     return res;
 }
+
+#ifdef VIEWEXER_HAS_IMAGE_PNG
+LoadResult load_png_rs(const std::filesystem::path& path, uint64_t file_size, int max_dim) {
+    LoadResult res;
+    struct AllocCtx {
+        ImageData* img = nullptr;
+        std::vector<AnimFrame> frames;
+    };
+    ImageData img;
+    AllocCtx ctx{&img, {}};
+
+    auto alloc_cb = [](void* user, uint32_t frame_idx, int32_t delay_ms, size_t byte_len) -> uint8_t* {
+        auto* c = static_cast<AllocCtx*>(user);
+        if (frame_idx == 0 && delay_ms == 0 && c->frames.empty()) {
+            c->img->u8_rgba.resize(byte_len);
+            return c->img->u8_rgba.data();
+        }
+        // Promote frame 0 into frames[] if APNG has multiple frames.
+        if (c->frames.empty() && !c->img->u8_rgba.empty()) {
+            AnimFrame f0;
+            f0.u8_rgba = std::move(c->img->u8_rgba);
+            f0.delay_ms = 100;
+            c->frames.push_back(std::move(f0));
+        }
+        AnimFrame f;
+        f.u8_rgba.resize(byte_len);
+        f.delay_ms = delay_ms > 0 ? delay_ms : 100;
+        c->frames.push_back(std::move(f));
+        return c->frames.back().u8_rgba.data();
+    };
+
+    const std::wstring wpath = path.wstring();
+    ViewexerPngInfo info{};
+    const int32_t ok = viewexer_png_decode_file_w(
+        reinterpret_cast<const uint16_t*>(wpath.data()), wpath.size(),
+        max_dim, alloc_cb, &ctx, &info);
+    if (!ok || info.width <= 0 || info.height <= 0) {
+        res.error = "image-png decode failed";
+        return res;
+    }
+
+    img.path = path;
+    img.width = info.width;
+    img.height = info.height;
+    img.source_width = info.source_width;
+    img.source_height = info.source_height;
+    img.is_downscaled = (info.is_downscaled != 0);
+    img.source_channels = info.source_channels;
+    img.bit_depth = info.bit_depth;
+    img.has_alpha = (info.has_alpha != 0);
+    img.dpi_x = info.dpi_x;
+    img.dpi_y = info.dpi_y;
+    img.file_size = file_size;
+    if (ctx.frames.size() > 1) {
+        img.format_name = "APNG";
+        img.frames = std::move(ctx.frames);
+        img.u8_rgba.clear();
+    } else {
+        img.format_name = "PNG";
+        if (img.u8_rgba.empty() && !ctx.frames.empty()) {
+            img.u8_rgba = std::move(ctx.frames[0].u8_rgba);
+        }
+    }
+
+    res.image = std::move(img);
+    return res;
+}
+#endif
 
 LoadResult load_png_wuffs(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     LoadResult res;
@@ -1752,7 +1823,7 @@ bool is_supported_image_extension(std::wstring_view ext) {
     const std::wstring lower = to_lower_w(ext);
     return lower == L".exr" || lower == L".tx" || lower == L".dds" || lower == L".avif" ||
            lower == L".jxl" || lower == L".heic" || lower == L".heif" || lower == L".svg" ||
-           lower == L".png" || lower == L".jpg" || lower == L".jpeg" ||
+           lower == L".png" || lower == L".apng" || lower == L".jpg" || lower == L".jpeg" ||
            lower == L".jfif" || lower == L".webp" || lower == L".tga" ||
            lower == L".tif" || lower == L".tiff" || lower == L".bmp" ||
            lower == L".gif" || lower == L".hdr" || lower == L".psd" ||
@@ -1770,8 +1841,24 @@ LoadResult load_image_file(const std::filesystem::path& path, int max_dim) {
 
     const std::wstring ext = to_lower_w(path.extension().wstring());
 
-    // Windows Photos-style streaming viewport-scaled decode for everyday PNG/JPEG stills:
-    // avoids allocating full 14 MB file buffers and 33+ MB 4K pixel buffers until zoomed in.
+#ifdef VIEWEXER_HAS_IMAGE_PNG
+    // Stream all PNG / APNG files through image-rs/image-png (with row-by-row downscaling when max_dim > 0).
+    if (ext == L".png" || ext == L".apng") {
+        res = load_png_rs(path, file_size, max_dim);
+        if (res.image) {
+            int ex_dx = 0, ex_dy = 0;
+            extract_exif_from_file(path, res.image->exif, ex_dx, ex_dy);
+            if (res.image->dpi_x == 0 && ex_dx > 0) {
+                res.image->dpi_x = ex_dx;
+                res.image->dpi_y = ex_dy;
+            }
+            return res;
+        }
+    }
+#endif
+
+    // Windows Photos-style streaming viewport-scaled decode for everyday JPEG stills (and PNG fallback):
+    // avoids allocating full file buffers and 33+ MB 4K pixel buffers until zoomed in.
     if (max_dim > 0 && (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".jfif")) {
         const char* label = (ext == L".png") ? "PNG" : "JPEG";
         res = load_wic_scaled_file(path, file_size, max_dim, label);

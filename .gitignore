@@ -12,3 +12,4 @@ vcpkg_installed/
 *.lib
 third_party/bui/
 third_party/resvg/
+crates/*/target/
