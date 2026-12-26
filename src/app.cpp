@@ -131,7 +131,7 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
         return hud_.is_pointer_over_hud(x, y, window_.width(), window_.height());
     };
 
-    if (!window_.create(instance, L"viewexer", 1280, 720, std::move(wcb))) {
+    if (!window_.create(instance, L"View-exer", 1280, 720, std::move(wcb))) {
         return false;
     }
 
@@ -335,10 +335,10 @@ void App::load_current_folder_image(bool autofit) {
             auto preview = std::make_shared<ImageData>(std::move(*thumb));
             apply_loaded_image(std::move(preview), false, true, false);
         } else {
-            window_.set_title(path.filename().wstring() + L" - viewexer");
+            window_.set_title(path.filename().wstring() + L" - View-exer");
         }
     } else {
-        window_.set_title(path.filename().wstring() + L" - viewexer");
+        window_.set_title(path.filename().wstring() + L" - View-exer");
     }
 
     // Queue high-priority async decode (viewport-scaled for large PNG/JPEG stills).
@@ -431,7 +431,7 @@ void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
     }
 
     hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
-    window_.set_title(image_->path.filename().wstring() + L" - viewexer");
+    window_.set_title(image_->path.filename().wstring() + L" - View-exer");
     window_.request_redraw();
 }
 

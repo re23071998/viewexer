@@ -11,7 +11,7 @@ namespace viewexer {
 namespace {
 
 constexpr const wchar_t* kProgId = L"viewexer.image";
-constexpr const wchar_t* kAppName = L"viewexer";
+constexpr const wchar_t* kAppName = L"View-exer";
 constexpr const wchar_t* kAppDesc = L"Fast DX11 image and VFX/game texture viewer";
 constexpr const wchar_t* kCapabilitiesPath = L"Software\\viewexer\\Capabilities";
 constexpr const wchar_t* kAppsExeKey = L"Software\\Classes\\Applications\\viewexer.exe";
@@ -102,7 +102,7 @@ bool register_windows_file_associations(std::wstring& out_message) {
 
     // 1. ProgID: HKCU\Software\Classes\viewexer.image
     const std::wstring prog_key = std::wstring(L"Software\\Classes\\") + kProgId;
-    if (!set_reg_sz(HKEY_CURRENT_USER, prog_key, nullptr, L"viewexer Image") ||
+    if (!set_reg_sz(HKEY_CURRENT_USER, prog_key, nullptr, L"View-exer Image") ||
         !set_reg_sz(HKEY_CURRENT_USER, prog_key + L"\\DefaultIcon", nullptr, default_icon) ||
         !set_reg_sz(HKEY_CURRENT_USER, prog_key + L"\\shell\\open\\command", nullptr, open_cmd)) {
         out_message = L"Failed to write ProgID registry keys.";
