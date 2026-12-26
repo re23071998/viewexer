@@ -86,6 +86,28 @@ void Window::save_window_state() const {
     RegCloseKey(key);
 }
 
+bool Window::load_bool_setting(const wchar_t* name, bool default_val) const {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\viewexer", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return default_val;
+    }
+    DWORD val = 0, type = 0, sz = sizeof(val);
+    const bool ok = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+                    type == REG_DWORD;
+    RegCloseKey(key);
+    return ok ? (val != 0) : default_val;
+}
+
+void Window::save_bool_setting(const wchar_t* name, bool val) const {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\viewexer", 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD dw = val ? 1u : 0u;
+    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
+    RegCloseKey(key);
+}
+
 void Window::update_normal_rect() {
     if (!hwnd_ || fullscreen_ || is_maximized() || IsIconic(hwnd_)) return;
     RECT rc{};
@@ -123,7 +145,7 @@ bool Window::create(HINSTANCE instance, const std::wstring& title, int width, in
     normal_rect_ = {x, y, x + w, y + h};
     has_normal_rect_ = true;
 
-    const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    const DWORD style = WS_OVERLAPPEDWINDOW;
     hwnd_ = CreateWindowExW(
         WS_EX_APPWINDOW,
         wc.lpszClassName,
@@ -133,11 +155,15 @@ bool Window::create(HINSTANCE instance, const std::wstring& title, int width, in
         nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
 
-    // Native dark frame + crisp Win11 shadow/rounded corners.
+    // Native dark frame + DWM open/close/min/max animations + crisp Win11 shadow/rounded corners.
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    BOOL disable_transitions = FALSE;
+    DwmSetWindowAttribute(hwnd_, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
     MARGINS shadow = {0, 0, 0, 1};
     DwmExtendFrameIntoClientArea(hwnd_, &shadow);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
     DragAcceptFiles(hwnd_, TRUE);
 
@@ -169,7 +195,9 @@ void Window::set_title(const std::wstring& title) {
 }
 
 void Window::minimize() {
-    if (hwnd_) ShowWindow(hwnd_, SW_MINIMIZE);
+    if (!hwnd_) return;
+    ReleaseCapture();
+    ShowWindow(hwnd_, SW_MINIMIZE);
 }
 
 void Window::toggle_maximize() {
@@ -178,6 +206,7 @@ void Window::toggle_maximize() {
         toggle_fullscreen();
         return;
     }
+    ReleaseCapture();
     ShowWindow(hwnd_, is_maximized() ? SW_RESTORE : SW_MAXIMIZE);
 }
 
@@ -197,7 +226,7 @@ void Window::toggle_fullscreen() {
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         fullscreen_ = true;
     } else {
-        const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE;
+        const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
         SetWindowPlacement(hwnd_, &saved_placement_);
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
@@ -229,14 +258,91 @@ void Window::autofit_to_image(int img_w, int img_h) {
         scale = std::min(static_cast<float>(max_w) / img_w, static_cast<float>(max_h) / img_h);
     }
 
-    int target_w = std::max(static_cast<int>(std::round(img_w * scale)), 480);
-    int target_h = std::max(static_cast<int>(std::round(img_h * scale)), 320);
-    target_w = std::min(target_w, max_w);
-    target_h = std::min(target_h, max_h);
+    int target_w = std::clamp(static_cast<int>(std::round(img_w * scale)), 320, std::max(320, max_w));
+    int target_h = std::clamp(static_cast<int>(std::round(img_h * scale)), 240, std::max(240, max_h));
 
-    const int x = mi.rcWork.left + (work_w - target_w) / 2;
-    const int y = mi.rcWork.top + (work_h - target_h) / 2;
+    RECT cur{};
+    GetWindowRect(hwnd_, &cur);
+    const int cur_cx = (cur.left + cur.right) / 2;
+    const int cur_cy = (cur.top + cur.bottom) / 2;
+    int x = cur_cx - target_w / 2;
+    int y = cur_cy - target_h / 2;
+    x = std::clamp(x, static_cast<int>(mi.rcWork.left), std::max<int>(mi.rcWork.left, mi.rcWork.right - target_w));
+    y = std::clamp(y, static_cast<int>(mi.rcWork.top), std::max<int>(mi.rcWork.top, mi.rcWork.bottom - target_h));
     SetWindowPos(hwnd_, nullptr, x, y, target_w, target_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    update_normal_rect();
+}
+
+void Window::fit_to_size(int target_w, int target_h) {
+    if (!hwnd_ || target_w <= 0 || target_h <= 0) return;
+    if (fullscreen_) {
+        toggle_fullscreen();
+    }
+    if (is_maximized()) {
+        ShowWindow(hwnd_, SW_RESTORE);
+    }
+
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    const int work_w = mi.rcWork.right - mi.rcWork.left;
+    const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+
+    target_w = std::clamp(target_w, 320, std::max(320, work_w));
+    target_h = std::clamp(target_h, 240, std::max(240, work_h));
+
+    RECT cur{};
+    GetWindowRect(hwnd_, &cur);
+    const int cur_cx = (cur.left + cur.right) / 2;
+    const int cur_cy = (cur.top + cur.bottom) / 2;
+    int x = cur_cx - target_w / 2;
+    int y = cur_cy - target_h / 2;
+    x = std::clamp(x, static_cast<int>(mi.rcWork.left), std::max<int>(mi.rcWork.left, mi.rcWork.right - target_w));
+    y = std::clamp(y, static_cast<int>(mi.rcWork.top), std::max<int>(mi.rcWork.top, mi.rcWork.bottom - target_h));
+
+    SetWindowPos(hwnd_, nullptr, x, y, target_w, target_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    update_normal_rect();
+}
+
+bool Window::fit_to_aspect_size(int target_w, int target_h, float aspect) {
+    if (!hwnd_ || fullscreen_ || is_maximized() || aspect <= 0.0f) return false;
+
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    const int work_w = mi.rcWork.right - mi.rcWork.left;
+    const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+
+    const int min_w = std::max(200, static_cast<int>(std::round(200.0f * aspect)));
+    const int min_h = std::max(200, static_cast<int>(std::round(200.0f / aspect)));
+    const float max_scale = std::min(static_cast<float>(work_w) / aspect, static_cast<float>(work_h));
+    const int max_h = std::max(min_h, static_cast<int>(std::floor(max_scale)));
+    const int max_w = std::max(min_w, static_cast<int>(std::floor(max_scale * aspect)));
+
+    int clamped_w = target_w;
+    int clamped_h = target_h;
+    bool clamped = false;
+    if (clamped_w > max_w || clamped_h > max_h) {
+        clamped_w = max_w;
+        clamped_h = max_h;
+        clamped = true;
+    } else if (clamped_w < min_w || clamped_h < min_h) {
+        clamped_w = min_w;
+        clamped_h = min_h;
+        clamped = true;
+    }
+
+    if (clamped_w != width_ || clamped_h != height_) {
+        RECT cur{};
+        GetWindowRect(hwnd_, &cur);
+        const int cur_cx = (cur.left + cur.right) / 2;
+        const int cur_cy = (cur.top + cur.bottom) / 2;
+        int x = cur_cx - clamped_w / 2;
+        int y = cur_cy - clamped_h / 2;
+        x = std::clamp(x, static_cast<int>(mi.rcWork.left), std::max<int>(mi.rcWork.left, mi.rcWork.right - clamped_w));
+        y = std::clamp(y, static_cast<int>(mi.rcWork.top), std::max<int>(mi.rcWork.top, mi.rcWork.bottom - clamped_h));
+        SetWindowPos(hwnd_, nullptr, x, y, clamped_w, clamped_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        update_normal_rect();
+    }
+    return !clamped;
 }
 
 void Window::request_redraw() {
@@ -259,6 +365,9 @@ LRESULT CALLBACK Window::wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
 LRESULT Window::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_NCACTIVATE:
+        return TRUE;
+
     case WM_NCCALCSIZE:
         if (wp == TRUE) {
             if (is_maximized() && !fullscreen_) {
@@ -293,6 +402,48 @@ LRESULT Window::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             if (bottom) return HTBOTTOM;
         }
         return HTCLIENT;
+    }
+
+    case WM_SIZING: {
+        if (locked_aspect_ > 0.0f && !fullscreen_ && !is_maximized()) {
+            auto* r = reinterpret_cast<RECT*>(lp);
+            const float a = locked_aspect_;
+            const int min_w = std::max(200, static_cast<int>(std::round(200.0f * a)));
+            const int min_h = std::max(200, static_cast<int>(std::round(200.0f / a)));
+            int w = r->right - r->left;
+            int h = r->bottom - r->top;
+
+            switch (wp) {
+            case WMSZ_LEFT:
+            case WMSZ_RIGHT:
+                w = std::max(w, min_w);
+                h = std::max(min_h, static_cast<int>(std::round(static_cast<float>(w) / a)));
+                if (wp == WMSZ_LEFT) r->left = r->right - w;
+                else r->right = r->left + w;
+                r->bottom = r->top + h;
+                break;
+            case WMSZ_TOP:
+            case WMSZ_BOTTOM:
+                h = std::max(h, min_h);
+                w = std::max(min_w, static_cast<int>(std::round(static_cast<float>(h) * a)));
+                if (wp == WMSZ_TOP) r->top = r->bottom - h;
+                else r->bottom = r->top + h;
+                r->right = r->left + w;
+                break;
+            default: {
+                const float proj_h = (static_cast<float>(w) * a + static_cast<float>(h)) / (a * a + 1.0f);
+                h = std::max(min_h, static_cast<int>(std::round(proj_h)));
+                w = std::max(min_w, static_cast<int>(std::round(static_cast<float>(h) * a)));
+                if (wp == WMSZ_TOPLEFT || wp == WMSZ_BOTTOMLEFT) r->left = r->right - w;
+                else r->right = r->left + w;
+                if (wp == WMSZ_TOPLEFT || wp == WMSZ_TOPRIGHT) r->top = r->bottom - h;
+                else r->bottom = r->top + h;
+                break;
+            }
+            }
+            return TRUE;
+        }
+        break;
     }
 
     case WM_MOVE:

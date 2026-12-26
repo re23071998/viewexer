@@ -2,6 +2,14 @@
 
 #include <GPU_raster.h>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -101,8 +109,11 @@ void draw_centered_text(BuiRaster* raster, float rx, float ry, float rw, float r
     float tw = 0.0f;
     const BuiTextRun* run = BUI_text_prepare(nullptr, font_flags, font_sz, text, len, &tw);
     if (!run) return;
+    float cap_w = 0.0f;
+    const BuiTextRun* cap_run = BUI_text_prepare(nullptr, font_flags, font_sz, "H", 1, &cap_w);
+    const BuiTextRun* ref_run = cap_run ? cap_run : run;
     int mw = 0, mh = 0, ox = 0, ascent = 0;
-    const uint8_t* mask = BUI_text_run_mask(run, &mw, &mh, &ox, &ascent);
+    const uint8_t* mask = BUI_text_run_mask(ref_run, &mw, &mh, &ox, &ascent);
     float ty = ry + rh * 0.5f + 4.0f;
     if (mask && mw > 0 && mh > 0) {
         int ink_top = mh, ink_bot = -1;
@@ -134,6 +145,8 @@ HudOverlay::~HudOverlay() {
 
 bool HudOverlay::init(HudCallbacks cb) {
     cb_ = std::move(cb);
+    const UINT dbl_ms = GetDoubleClickTime();
+    tooltip_delay_ms_ = std::max<int>(600, static_cast<int>(dbl_ms));
     return true;
 }
 
@@ -185,23 +198,23 @@ HudOverlay::BottomLayout HudOverlay::compute_bottom_layout(int win_w, int win_h)
     const int btn_h = 28;
     const int btn_y = bar_y + (kBarH - btn_h) / 2;
 
-    // Right: ... [RGB|R|G|B|A]  <space>  [Fit] [1:1] [Fullscreen]
+    // Right: ... [RGB|R|G|B|A]  <space>  [Fit Window] [Follow Window] [Fullscreen]
     // Offset right hitbox by 8px so the centered 17px icon sits 16px from the right edge (matching left pad_x).
     const int fs_w = 32;
     const int right_pad = 8;
     L.fs_btn = {win_w - right_pad - fs_w, btn_y, fs_w, btn_h};
 
-    const int actual_w = 32;
-    const int fit_w = 32;
-    L.actual_btn = {L.fs_btn.x - 4 - actual_w, btn_y, actual_w, btn_h};
-    L.fit_btn = {L.actual_btn.x - 4 - fit_w, btn_y, fit_w, btn_h};
+    const int follow_win_w = 32;
+    const int fit_win_w = 32;
+    L.follow_win_btn = {L.fs_btn.x - 4 - follow_win_w, btn_y, follow_win_w, btn_h};
+    L.fit_win_btn = {L.follow_win_btn.x - 4 - fit_win_w, btn_y, fit_win_w, btn_h};
 
     const int gap_after_ch = 12;
     const int ch_h = 22;
     const int ch_y = bar_y + (kBarH - ch_h) / 2;
     const int seg_widths[5] = {34, 22, 22, 22, 22}; // RGB, R, G, B, A
     const int group_w = seg_widths[0] + seg_widths[1] + seg_widths[2] + seg_widths[3] + seg_widths[4];
-    const int group_x = L.fit_btn.x - gap_after_ch - group_w;
+    const int group_x = L.fit_win_btn.x - gap_after_ch - group_w;
     L.ch_group = {group_x, ch_y, group_w, ch_h};
 
     int cx = group_x;
@@ -229,8 +242,8 @@ HudOverlay::BottomBtn HudOverlay::hit_test_bottom_buttons(int x, int y, int win_
     if (filename_btn_rect_.w > 0 && filename_btn_rect_.contains(x, y)) return BottomBtn::Filename;
     const auto L = compute_bottom_layout(win_w, win_h);
     if (L.fs_btn.contains(x, y)) return BottomBtn::Fullscreen;
-    if (L.actual_btn.contains(x, y)) return BottomBtn::ZoomActual;
-    if (L.fit_btn.contains(x, y)) return BottomBtn::ZoomFit;
+    if (L.fit_win_btn.contains(x, y)) return BottomBtn::FitWindow;
+    if (L.follow_win_btn.contains(x, y)) return BottomBtn::FollowWindow;
     if (L.hist_btn.contains(x, y)) return BottomBtn::Histogram;
     if (L.ocio_btn.contains(x, y)) return BottomBtn::Ocio;
     if (L.ch_btns[0].contains(x, y)) return BottomBtn::ChRGB;
@@ -239,6 +252,39 @@ HudOverlay::BottomBtn HudOverlay::hit_test_bottom_buttons(int x, int y, int win_
     if (L.ch_btns[3].contains(x, y)) return BottomBtn::ChB;
     if (L.ch_btns[4].contains(x, y)) return BottomBtn::ChA;
     return BottomBtn::None;
+}
+
+int HudOverlay::current_tooltip_key() const {
+    if (top_visible_ && hovered_top_btn_ != TopBtn::None) return 100 + static_cast<int>(hovered_top_btn_);
+    if (hovered_open_btn_ && open_btn_rect_.w > 0) return 200;
+    if (hovered_ocio_item_ >= 0) return 0;
+    if (hovered_info_close_ && info_close_rect_.w > 0) return 301;
+    if (hovered_hist_close_ && hist_close_rect_.w > 0) return 302;
+    if (hovered_ocio_close_ && ocio_close_rect_.w > 0) return 303;
+    if (hovered_ocio_toggle_ && ocio_toggle_rect_.w > 0) return 304;
+    if (hovered_ocio_row_ >= 0 && hovered_ocio_row_ < 3 && ocio_row_rects_[hovered_ocio_row_].w > 0) return 310 + hovered_ocio_row_;
+    if (bottom_visible_ && hovered_bottom_btn_ != BottomBtn::None) return 400 + static_cast<int>(hovered_bottom_btn_);
+    if (hovered_side_btn_ != SideBtn::None) return 500 + static_cast<int>(hovered_side_btn_);
+    return 0;
+}
+
+int HudOverlay::tooltip_wait_ms() const {
+    if (tooltip_hover_key_ == 0 || tooltip_visible_) return -1;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tooltip_hover_start_).count();
+    const int rem = tooltip_delay_ms_ - static_cast<int>(elapsed);
+    return rem > 0 ? rem : 0;
+}
+
+bool HudOverlay::update_tooltip_timer() {
+    if (tooltip_hover_key_ == 0 || tooltip_visible_) return false;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tooltip_hover_start_).count();
+    if (elapsed >= tooltip_delay_ms_) {
+        tooltip_visible_ = true;
+        return true;
+    }
+    return false;
 }
 
 void HudOverlay::on_mouse_move(int x, int y, int win_w, int win_h, int /*mods*/) {
@@ -281,6 +327,19 @@ void HudOverlay::on_mouse_move(int x, int y, int win_w, int win_h, int /*mods*/)
     hovered_open_btn_ = open_btn_rect_.w > 0 && open_btn_rect_.contains(x, y);
     bottom_visible_ = (y >= win_h - kBottomTriggerH && y <= win_h);
     hovered_bottom_btn_ = bottom_visible_ ? hit_test_bottom_buttons(x, y, win_w, win_h) : BottomBtn::None;
+
+    const int key = current_tooltip_key();
+    if (key != tooltip_suppressed_key_) {
+        tooltip_suppressed_key_ = 0;
+    }
+    const int effective_key = (key == tooltip_suppressed_key_) ? 0 : key;
+    if (effective_key != tooltip_hover_key_) {
+        tooltip_hover_key_ = effective_key;
+        tooltip_visible_ = false;
+        tooltip_hover_start_ = std::chrono::steady_clock::now();
+    } else if (effective_key != 0 && !tooltip_visible_) {
+        tooltip_hover_start_ = std::chrono::steady_clock::now();
+    }
 }
 
 void HudOverlay::on_mouse_leave() {
@@ -298,9 +357,15 @@ void HudOverlay::on_mouse_leave() {
     hovered_open_btn_ = false;
     bottom_visible_ = false;
     hovered_bottom_btn_ = BottomBtn::None;
+    tooltip_hover_key_ = 0;
+    tooltip_suppressed_key_ = 0;
+    tooltip_visible_ = false;
 }
 
 bool HudOverlay::on_mouse_down(int x, int y, int win_w, int win_h, int /*mods*/) {
+    tooltip_suppressed_key_ = current_tooltip_key();
+    tooltip_hover_key_ = 0;
+    tooltip_visible_ = false;
     if (top_visible_) {
         const TopBtn btn = hit_test_top_buttons(x, y, win_w);
         if (btn == TopBtn::Min) {
@@ -416,11 +481,11 @@ bool HudOverlay::on_mouse_down(int x, int y, int win_w, int win_h, int /*mods*/)
         case BottomBtn::Histogram:
             hist_open_ = !hist_open_;
             break;
-        case BottomBtn::ZoomFit:
-            if (cb_.on_zoom_fit) cb_.on_zoom_fit();
+        case BottomBtn::FollowWindow:
+            if (cb_.on_toggle_follow_window) cb_.on_toggle_follow_window();
             break;
-        case BottomBtn::ZoomActual:
-            if (cb_.on_zoom_actual) cb_.on_zoom_actual();
+        case BottomBtn::FitWindow:
+            if (cb_.on_fit_window) cb_.on_fit_window();
             break;
         case BottomBtn::Fullscreen:
             if (cb_.on_toggle_fullscreen) cb_.on_toggle_fullscreen();
@@ -441,7 +506,7 @@ bool HudOverlay::on_mouse_down(int x, int y, int win_w, int win_h, int /*mods*/)
             if (cb_.on_channel_change) cb_.on_channel_change(ChannelMode::A);
             break;
         case BottomBtn::None:
-            break;
+            return false;
         }
         return true;
     }
@@ -530,7 +595,7 @@ void HudOverlay::draw_empty_prompt(int win_w, int win_h, const HudViewState& sta
                     sub, sub_len, 12.5f, sub_col);
 }
 
-void HudOverlay::draw_top_buttons(int win_w) {
+void HudOverlay::draw_top_buttons(int win_w, const HudViewState& state) {
     if (!top_visible_) return;
 
     struct BtnDef {
@@ -563,7 +628,16 @@ void HudOverlay::draw_top_buttons(int win_w) {
         if (b.id == TopBtn::Min) {
             BUI_raster_fill_rect(raster_, ix, iy + 5.0f, 10.0f, 1.0f, icon_col);
         } else if (b.id == TopBtn::Max) {
-            BUI_raster_frame_rect(raster_, ix, iy, 10.0f, 10.0f, 1.0f, icon_col);
+            if (state.is_maximized || state.is_fullscreen) {
+                // Windows Restore icon (overlapping double-square, 10x10 footprint)
+                BUI_raster_frame_rect(raster_, ix, iy + 2.0f, 8.0f, 8.0f, 1.0f, icon_col);
+                BUI_raster_fill_rect(raster_, ix + 2.0f, iy, 8.0f, 1.0f, icon_col);
+                BUI_raster_fill_rect(raster_, ix + 2.0f, iy + 1.0f, 1.0f, 1.0f, icon_col);
+                BUI_raster_fill_rect(raster_, ix + 9.0f, iy + 1.0f, 1.0f, 7.0f, icon_col);
+                BUI_raster_fill_rect(raster_, ix + 8.0f, iy + 7.0f, 1.0f, 1.0f, icon_col);
+            } else {
+                BUI_raster_frame_rect(raster_, ix, iy, 10.0f, 10.0f, 1.0f, icon_col);
+            }
         } else if (b.id == TopBtn::Close) {
             BUI_raster_line(raster_, ix + 0.5f, iy + 0.5f, ix + 9.5f, iy + 9.5f, 1.25f, icon_col);
             BUI_raster_line(raster_, ix + 9.5f, iy + 0.5f, ix + 0.5f, iy + 9.5f, 1.25f, icon_col);
@@ -1314,7 +1388,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, obg);
         }
         const bool active = state.ocio.enabled;
-        const int flags = active ? BUI_FONT_BOLD : 0;
+        const int flags = BUI_FONT_BOLD;
         const float fsz = 11.5f;
         const float x_off = active ? 3.0f : 0.0f;
         draw_centered_text(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
@@ -1416,31 +1490,41 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         BUI_raster_set_font(raster_, nullptr, 0);
     }
 
-    // --- Right: Zoom to Fit button ---
+    // --- Right: Window Follow Image Size toggle button ---
     {
-        const RectI& r = L.fit_btn;
-        const bool hov = (hovered_bottom_btn_ == BottomBtn::ZoomFit);
-        if (hov) {
-            BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
-                                  static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, hover_bg);
+        const RectI& r = L.follow_win_btn;
+        const bool active = state.follow_image_size;
+        const bool hov = (hovered_bottom_btn_ == BottomBtn::FollowWindow);
+        if (active || hov) {
+            const float fbg[4] = {1.0f, 1.0f, 1.0f, hov ? 0.16f : 0.11f};
+            const float fout[4] = {1.0f, 1.0f, 1.0f, active ? 0.24f : 0.0f};
+            BUI_raster_widget(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+                              static_cast<float>(r.w), static_cast<float>(r.h),
+                              4.0f, BUI_CORNER_ALL, fbg, fbg, active ? fout : nullptr, active ? 1.0f : 0.0f, nullptr);
         }
 
-        const float* col = hov ? white : white_dim;
+        const float* col = (active || hov) ? white : white_dim;
         const float no_fill[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const float bw = 17.0f;
         const float bh = 14.0f;
         const float fx = std::floor(r.x + (r.w - bw) * 0.5f);
         const float fy = std::floor(r.y + (r.h - bh) * 0.5f);
-        // Outer viewport frame (17x14) + inner fitted image rectangle
+        // Outer frame (17x14) + diagonal two-way resize arrow inside
         BUI_raster_widget(raster_, fx, fy, bw, bh, 2.0f, BUI_CORNER_ALL,
                           no_fill, no_fill, col, 1.25f, nullptr);
-        BUI_raster_round_rect(raster_, fx + 4.0f, fy + 4.0f, 9.0f, 6.0f, 1.0f, col);
+        const float x0 = fx + 4.2f, y0 = fy + 3.6f;
+        const float x1 = fx + bw - 4.2f, y1 = fy + bh - 3.6f;
+        BUI_raster_line(raster_, x0, y0, x1, y1, 1.25f, col);
+        BUI_raster_line(raster_, x0, y0, x0 + 3.4f, y0, 1.25f, col);
+        BUI_raster_line(raster_, x0, y0, x0, y0 + 3.4f, 1.25f, col);
+        BUI_raster_line(raster_, x1, y1, x1 - 3.4f, y1, 1.25f, col);
+        BUI_raster_line(raster_, x1, y1, x1, y1 - 3.4f, 1.25f, col);
     }
 
-    // --- Right: Actual Size (1:1) button ---
+    // --- Right: Fit Window to Image button ---
     {
-        const RectI& r = L.actual_btn;
-        const bool hov = (hovered_bottom_btn_ == BottomBtn::ZoomActual);
+        const RectI& r = L.fit_win_btn;
+        const bool hov = (hovered_bottom_btn_ == BottomBtn::FitWindow);
         if (hov) {
             BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, hover_bg);
@@ -1450,29 +1534,13 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const float no_fill[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const float bw = 17.0f;
         const float bh = 14.0f;
-        const float bx = std::floor(r.x + (r.w - bw) * 0.5f);
-        const float by = std::floor(r.y + (r.h - bh) * 0.5f);
-        BUI_raster_widget(raster_, bx, by, bw, bh, 2.0f, BUI_CORNER_ALL,
+        const float wx = std::floor(r.x + (r.w - bw) * 0.5f);
+        const float wy = std::floor(r.y + (r.h - bh) * 0.5f);
+        // Window frame (17x14) with top titlebar line and tightly fitted inner image rect
+        BUI_raster_widget(raster_, wx, wy, bw, bh, 2.0f, BUI_CORNER_ALL,
                           no_fill, no_fill, col, 1.25f, nullptr);
-
-        // Optically centered procedural "1:1" glyph
-        const float cx = bx + bw * 0.5f;
-        const float cy = by + bh * 0.5f;
-        const float st = 1.25f;
-        const float top = cy - 3.0f;
-        const float h = 6.0f;
-
-        // Left '1'
-        BUI_raster_fill_rect(raster_, cx - 3.75f, top, st, h, col);
-        BUI_raster_fill_rect(raster_, cx - 4.70f, top + 0.6f, 1.0f, 1.1f, col);
-
-        // Colon ':'
-        BUI_raster_fill_rect(raster_, cx - 0.70f, cy - 2.1f, st, st, col);
-        BUI_raster_fill_rect(raster_, cx - 0.70f, cy + 0.85f, st, st, col);
-
-        // Right '1'
-        BUI_raster_fill_rect(raster_, cx + 2.95f, top, st, h, col);
-        BUI_raster_fill_rect(raster_, cx + 2.00f, top + 0.6f, 1.0f, 1.1f, col);
+        BUI_raster_fill_rect(raster_, wx + 1.0f, wy + 3.5f, bw - 2.0f, 1.1f, col);
+        BUI_raster_round_rect(raster_, wx + 2.5f, wy + 5.75f, bw - 5.0f, bh - 8.25f, 1.0f, col);
     }
 
     // --- Right: Fullscreen button (mpv 4-corner bracket icon) ---
@@ -1527,6 +1595,147 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
     }
 }
 
+void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
+    if (!tooltip_visible_) return;
+    const char* text = nullptr;
+    RectI anchor{};
+    bool place_beside_right = false;
+    bool place_beside_left = false;
+
+    if (top_visible_ && hovered_top_btn_ != TopBtn::None) {
+        if (hovered_top_btn_ == TopBtn::Min) {
+            text = "Minimize";
+            anchor = {win_w - kBtnW * 3, 0, kBtnW, kBtnH};
+        } else if (hovered_top_btn_ == TopBtn::Max) {
+            text = state.is_maximized ? "Restore" : "Maximize";
+            anchor = {win_w - kBtnW * 2, 0, kBtnW, kBtnH};
+        } else if (hovered_top_btn_ == TopBtn::Close) {
+            text = "Close";
+            anchor = {win_w - kBtnW, 0, kBtnW, kBtnH};
+        }
+    } else if (!state.has_image && hovered_open_btn_ && open_btn_rect_.w > 0) {
+        text = "Open Image (Ctrl+O)";
+        anchor = open_btn_rect_;
+    } else if (state.has_image && hovered_ocio_item_ >= 0) {
+        return;
+    } else if (state.has_image && hovered_info_close_ && info_close_rect_.w > 0) {
+        text = "Close Image Info";
+        anchor = info_close_rect_;
+    } else if (state.has_image && hovered_hist_close_ && hist_close_rect_.w > 0) {
+        text = "Close Histogram";
+        anchor = hist_close_rect_;
+    } else if (state.has_image && hovered_ocio_close_ && ocio_close_rect_.w > 0) {
+        text = "Close OCIO";
+        anchor = ocio_close_rect_;
+    } else if (state.has_image && hovered_ocio_toggle_ && ocio_toggle_rect_.w > 0) {
+        text = state.ocio.enabled ? "Disable OCIO (O)" : "Enable OCIO (O)";
+        anchor = ocio_toggle_rect_;
+    } else if (state.has_image && hovered_ocio_row_ >= 0 && hovered_ocio_row_ < 3 && ocio_row_rects_[hovered_ocio_row_].w > 0) {
+        static constexpr const char* kOcioRowTips[3] = {"Input Color Space", "Display Device", "View Transform"};
+        text = kOcioRowTips[hovered_ocio_row_];
+        anchor = ocio_row_rects_[hovered_ocio_row_];
+    } else if (state.has_image && bottom_visible_ && hovered_bottom_btn_ != BottomBtn::None) {
+        const auto L = compute_bottom_layout(win_w, win_h);
+        switch (hovered_bottom_btn_) {
+        case BottomBtn::Filename:
+            text = "Image Info (I)";
+            anchor = filename_btn_rect_;
+            break;
+        case BottomBtn::Ocio:
+            text = "OpenColorIO (O)";
+            anchor = L.ocio_btn;
+            break;
+        case BottomBtn::Histogram:
+            text = "Histogram (H)";
+            anchor = L.hist_btn;
+            break;
+        case BottomBtn::ChRGB:
+            text = "RGB Channels (C)";
+            anchor = L.ch_btns[0];
+            break;
+        case BottomBtn::ChR:
+            text = "Red Channel (R)";
+            anchor = L.ch_btns[1];
+            break;
+        case BottomBtn::ChG:
+            text = "Green Channel (G)";
+            anchor = L.ch_btns[2];
+            break;
+        case BottomBtn::ChB:
+            text = "Blue Channel (B)";
+            anchor = L.ch_btns[3];
+            break;
+        case BottomBtn::ChA:
+            text = "Alpha Channel (A)";
+            anchor = L.ch_btns[4];
+            break;
+        case BottomBtn::FitWindow:
+            text = "Fit Window to Image";
+            anchor = L.fit_win_btn;
+            break;
+        case BottomBtn::FollowWindow:
+            text = state.follow_image_size ? "Follow Image Size: ON" : "Follow Image Size: OFF";
+            anchor = L.follow_win_btn;
+            break;
+        case BottomBtn::Fullscreen:
+            text = state.is_fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)";
+            anchor = L.fs_btn;
+            break;
+        case BottomBtn::None:
+            break;
+        }
+    } else if (state.has_image && hovered_side_btn_ != SideBtn::None) {
+        anchor = compute_side_button(hovered_side_btn_, win_w, win_h);
+        if (hovered_side_btn_ == SideBtn::Prev) {
+            text = "Previous Image (Left)";
+            place_beside_right = true;
+        } else if (hovered_side_btn_ == SideBtn::Next) {
+            text = "Next Image (Right)";
+            place_beside_left = true;
+        }
+    }
+
+    if (!text || anchor.w <= 0 || anchor.h <= 0) return;
+
+    const int len = static_cast<int>(std::strlen(text));
+    const float font_sz = 11.5f;
+    float tw = 0.0f;
+    BUI_text_measure(nullptr, 0, font_sz, text, len, &tw);
+    const int tip_w = static_cast<int>(std::ceil(tw)) + 16;
+    constexpr int tip_h = 24;
+    constexpr int gap = 7;
+    constexpr int margin = 8;
+
+    int tx = 0;
+    int ty = 0;
+    if (place_beside_right) {
+        tx = anchor.x + anchor.w + gap;
+        ty = anchor.y + (anchor.h - tip_h) / 2;
+    } else if (place_beside_left) {
+        tx = anchor.x - gap - tip_w;
+        ty = anchor.y + (anchor.h - tip_h) / 2;
+    } else {
+        tx = anchor.x + (anchor.w - tip_w) / 2;
+        ty = anchor.y - gap - tip_h;
+        if (ty < 6) {
+            ty = anchor.y + anchor.h + gap;
+        }
+    }
+    tx = std::clamp(tx, margin, std::max(margin, win_w - tip_w - margin));
+    ty = std::clamp(ty, 6, std::max(6, win_h - tip_h - 6));
+
+    BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+    const float bg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
+    const float outline[4] = {1.0f, 1.0f, 1.0f, 0.18f};
+    const float fg[4] = {1.0f, 1.0f, 1.0f, 0.92f};
+    BUI_raster_widget(raster_, static_cast<float>(tx), static_cast<float>(ty),
+                      static_cast<float>(tip_w), static_cast<float>(tip_h),
+                      5.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+    draw_centered_text(raster_, static_cast<float>(tx), static_cast<float>(ty),
+                       static_cast<float>(tip_w), static_cast<float>(tip_h),
+                       text, len, 0, font_sz, fg);
+}
+
 bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
     if (win_w <= 0 || win_h <= 0) return false;
     if (!has_visible_content(state)) return false;
@@ -1552,7 +1761,8 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
         draw_ocio_panel(win_w, win_h, state);
         draw_bottom_bar(win_w, win_h, state);
     }
-    draw_top_buttons(win_w);
+    draw_top_buttons(win_w, state);
+    draw_tooltip(win_w, win_h, state);
 
     BUI_raster_end_frame(raster_);
     return true;

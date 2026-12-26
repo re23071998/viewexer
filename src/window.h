@@ -40,6 +40,11 @@ public:
     void toggle_fullscreen();
     void begin_drag_move();
     void autofit_to_image(int img_w, int img_h);
+    void fit_to_size(int target_w, int target_h);
+    bool fit_to_aspect_size(int target_w, int target_h, float aspect);
+    void set_locked_aspect(float aspect) { locked_aspect_ = aspect; }
+    bool load_bool_setting(const wchar_t* name, bool default_val) const;
+    void save_bool_setting(const wchar_t* name, bool val) const;
     void request_redraw();
 
 private:
@@ -56,6 +61,7 @@ private:
     bool fullscreen_ = false;
     bool start_maximized_ = false;
     bool has_normal_rect_ = false;
+    float locked_aspect_ = 0.0f;
     RECT normal_rect_{};
     WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
     WindowCallbacks cb_;

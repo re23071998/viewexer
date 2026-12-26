@@ -70,8 +70,8 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     hcb.on_next_image = [this]() {
         if (folder_.step_next()) load_current_folder_image(false);
     };
-    hcb.on_zoom_fit = [this]() { fit_to_window(); };
-    hcb.on_zoom_actual = [this]() { set_actual_size(); };
+    hcb.on_toggle_follow_window = [this]() { toggle_follow_image_size(); };
+    hcb.on_fit_window = [this]() { fit_window_to_image(); };
     hcb.on_toggle_fullscreen = [this]() {
         window_.toggle_fullscreen();
         window_.request_redraw();
@@ -82,6 +82,8 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     hcb.on_ocio_set_display = [this](const std::string& d) { set_ocio_display(d); };
     hcb.on_ocio_set_view = [this](const std::string& v) { set_ocio_view(v); };
     hud_.init(std::move(hcb));
+
+    follow_image_size_ = window_.load_bool_setting(L"FollowImageSize", false);
 
     if (initial_file && !initial_file->empty()) {
         open_path(*initial_file, true);
@@ -106,6 +108,11 @@ int App::run() {
             DispatchMessageW(&msg);
         }
 
+        if (hud_.update_tooltip_timer()) {
+            render_frame();
+        }
+
+        const int tip_wait = hud_.tooltip_wait_ms();
         const bool anim_running = image_ && image_->is_animated() && !anim_paused_;
         if (anim_running) {
             const auto now = std::chrono::steady_clock::now();
@@ -118,11 +125,14 @@ int App::run() {
             }
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                 anim_next_tick_ - std::chrono::steady_clock::now()).count();
-            const DWORD wait_ms = static_cast<DWORD>(std::clamp<long long>(rem, 1, 16));
+            DWORD wait_ms = static_cast<DWORD>(std::clamp<long long>(rem, 1, 16));
+            if (tip_wait >= 0) wait_ms = std::min(wait_ms, static_cast<DWORD>(std::max(1, tip_wait)));
             MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
         } else if (toast_active_) {
             render_frame();
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
+        } else if (tip_wait >= 0) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(std::max(1, tip_wait)), QS_ALLINPUT);
         } else {
             WaitMessage();
         }
@@ -179,6 +189,15 @@ void App::load_current_folder_image(bool autofit) {
     apply_auto_color_routing();
 
     (void)autofit;
+    if (follow_image_size_ && image_->width > 0 && image_->height > 0) {
+        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+        window_.set_locked_aspect(aspect);
+        const int target_h = std::max(200, window_.height());
+        const int target_w = std::max(1, static_cast<int>(std::round(static_cast<float>(target_h) * aspect)));
+        window_.fit_to_aspect_size(target_w, target_h, aspect);
+    } else {
+        window_.set_locked_aspect(0.0f);
+    }
     fit_to_window();
 
     window_.set_title(image_->path.filename().wstring() + L" - viewexer");
@@ -403,6 +422,12 @@ void App::fit_to_window() {
 
 void App::set_actual_size() {
     if (!image_) return;
+    if (follow_image_size_ && !window_.is_fullscreen() && !window_.is_maximized() &&
+        image_->width > 0 && image_->height > 0) {
+        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+        fitted_ = false;
+        window_.fit_to_aspect_size(image_->width, image_->height, aspect);
+    }
     zoom_ = 1.0f;
     pan_x_ = 0.0f;
     pan_y_ = 0.0f;
@@ -410,12 +435,82 @@ void App::set_actual_size() {
     window_.request_redraw();
 }
 
+void App::fit_window_to_image() {
+    if (!image_ || zoom_ <= 0.0f) return;
+    const int target_w = static_cast<int>(std::round(image_->width * zoom_));
+    const int target_h = static_cast<int>(std::round(image_->height * zoom_));
+    const float preserved_zoom = zoom_;
+    const bool was_fitted = fitted_;
+    fitted_ = false;
+    window_.fit_to_size(target_w, target_h);
+    pan_x_ = 0.0f;
+    pan_y_ = 0.0f;
+    zoom_ = preserved_zoom;
+    fitted_ = was_fitted &&
+              std::abs(window_.width() - target_w) <= 1 &&
+              std::abs(window_.height() - target_h) <= 1;
+    window_.request_redraw();
+}
+
+void App::toggle_follow_image_size() {
+    follow_image_size_ = !follow_image_size_;
+    window_.save_bool_setting(L"FollowImageSize", follow_image_size_);
+    if (follow_image_size_ && image_ && image_->width > 0 && image_->height > 0 && zoom_ > 0.0f) {
+        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+        window_.set_locked_aspect(aspect);
+        const int target_w = static_cast<int>(std::round(image_->width * zoom_));
+        const int target_h = static_cast<int>(std::round(image_->height * zoom_));
+        const float preserved_zoom = zoom_;
+        fitted_ = false;
+        const bool exact_fit = window_.fit_to_aspect_size(target_w, target_h, aspect);
+        zoom_ = preserved_zoom;
+        if (exact_fit) {
+            pan_x_ = 0.0f;
+            pan_y_ = 0.0f;
+            fitted_ = true;
+        }
+    } else {
+        window_.set_locked_aspect(0.0f);
+    }
+    window_.request_redraw();
+}
+
 void App::zoom_at(int cursor_x, int cursor_y, float factor) {
     if (!image_) return;
     const float old_zoom = zoom_;
     const float new_zoom = std::clamp(old_zoom * factor, 0.02f, 64.0f);
-    const float ratio = new_zoom / old_zoom;
 
+    if (follow_image_size_ && !window_.is_fullscreen() && !window_.is_maximized() &&
+        image_->width > 0 && image_->height > 0) {
+        const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
+        const int target_w = static_cast<int>(std::round(image_->width * new_zoom));
+        const int target_h = static_cast<int>(std::round(image_->height * new_zoom));
+        const bool was_fitted = fitted_;
+        fitted_ = false;
+        if (window_.fit_to_aspect_size(target_w, target_h, aspect)) {
+            zoom_ = new_zoom;
+            pan_x_ = 0.0f;
+            pan_y_ = 0.0f;
+            fitted_ = true;
+            window_.request_redraw();
+            return;
+        }
+        const float ratio = new_zoom / old_zoom;
+        const float cx = cursor_x - window_.width() * 0.5f;
+        const float cy = cursor_y - window_.height() * 0.5f;
+        if (was_fitted) {
+            pan_x_ = 0.0f;
+            pan_y_ = 0.0f;
+        }
+        pan_x_ = cx - (cx - pan_x_) * ratio;
+        pan_y_ = cy - (cy - pan_y_) * ratio;
+        zoom_ = new_zoom;
+        fitted_ = false;
+        window_.request_redraw();
+        return;
+    }
+
+    const float ratio = new_zoom / old_zoom;
     const float cx = cursor_x - window_.width() * 0.5f;
     const float cy = cursor_y - window_.height() * 0.5f;
     pan_x_ = cx - (cx - pan_x_) * ratio;
@@ -852,12 +947,21 @@ void App::on_lbutton_down(int x, int y, int mods) {
         return;
     }
 
-    if (y >= 0 && y < HudOverlay::top_bar_height()) {
+    if (!image_) {
         window_.begin_drag_move();
         return;
     }
 
-    if (!image_) return;
+    const bool in_top_drag = (y >= 0 && y < HudOverlay::top_bar_height());
+    const bool in_bottom_drag = hud_.is_bottom_bar_visible() &&
+                                (y >= window_.height() - HudOverlay::bottom_bar_height());
+    const bool follow_fits = follow_image_size_ &&
+                             image_->width * zoom_ <= window_.width() + 1.0f &&
+                             image_->height * zoom_ <= window_.height() + 1.0f;
+    if (in_top_drag || in_bottom_drag || follow_fits) {
+        window_.begin_drag_move();
+        return;
+    }
 
     panning_ = true;
     drag_last_x_ = x;
@@ -1035,6 +1139,8 @@ void App::render_frame() {
     HudViewState hs{};
     hs.has_image = image_ != nullptr;
     hs.is_fullscreen = window_.is_fullscreen();
+    hs.is_maximized = window_.is_maximized();
+    hs.follow_image_size = follow_image_size_;
     if (image_) {
         hs.filename = path_to_utf8(image_->path.filename());
         hs.format_name = image_->format_name;

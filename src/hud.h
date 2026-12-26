@@ -2,6 +2,7 @@
 
 #include "image.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -18,8 +19,8 @@ struct HudCallbacks {
     std::function<void()> on_open_file;
     std::function<void()> on_prev_image;
     std::function<void()> on_next_image;
-    std::function<void()> on_zoom_fit;
-    std::function<void()> on_zoom_actual;
+    std::function<void()> on_toggle_follow_window;
+    std::function<void()> on_fit_window;
     std::function<void()> on_toggle_fullscreen;
     std::function<void(ChannelMode)> on_channel_change;
     std::function<void()> on_ocio_toggle;
@@ -60,6 +61,8 @@ struct HudOcioState {
 struct HudViewState {
     bool has_image = false;
     bool is_fullscreen = false;
+    bool is_maximized = false;
+    bool follow_image_size = false;
     std::string filename;
     std::string format_name;
     int bit_depth = 0;
@@ -102,6 +105,11 @@ public:
     void set_ocio_open(bool open) { ocio_open_ = open; if (!open) ocio_dropdown_ = OcioDropdown::None; }
 
     static constexpr int top_bar_height() { return kBtnH; }
+    static constexpr int bottom_bar_height() { return kBarH; }
+    bool is_bottom_bar_visible() const { return bottom_visible_; }
+
+    int tooltip_wait_ms() const;
+    bool update_tooltip_timer();
 
     bool render(int win_w, int win_h, const HudViewState& state);
 
@@ -122,8 +130,8 @@ private:
         ChG,
         ChB,
         ChA,
-        ZoomFit,
-        ZoomActual,
+        FollowWindow,
+        FitWindow,
         Fullscreen,
     };
     enum class OcioDropdown { None, Input, Display, View };
@@ -142,8 +150,8 @@ private:
         RectI hist_btn;
         RectI ch_group;
         RectI ch_btns[5]; // RGB, R, G, B, A
-        RectI fit_btn;
-        RectI actual_btn;
+        RectI follow_win_btn;
+        RectI fit_win_btn;
         RectI fs_btn;
     };
 
@@ -152,14 +160,16 @@ private:
     SideBtn hit_test_side_buttons(int x, int y, int win_w, int win_h) const;
     BottomLayout compute_bottom_layout(int win_w, int win_h) const;
     BottomBtn hit_test_bottom_buttons(int x, int y, int win_w, int win_h) const;
+    int current_tooltip_key() const;
 
     void draw_empty_prompt(int win_w, int win_h, const HudViewState& state);
-    void draw_top_buttons(int win_w);
+    void draw_top_buttons(int win_w, const HudViewState& state);
     void draw_side_buttons(int win_w, int win_h);
     void draw_info_panel(int win_w, int win_h, const HudViewState& state);
     void draw_histogram_panel(int win_w, int win_h, const HudViewState& state);
     void draw_ocio_panel(int win_w, int win_h, const HudViewState& state);
     void draw_bottom_bar(int win_w, int win_h, const HudViewState& state);
+    void draw_tooltip(int win_w, int win_h, const HudViewState& state);
 
     HudCallbacks cb_;
     BuiRaster* raster_ = nullptr;
@@ -204,6 +214,12 @@ private:
     RectI ocio_row_rects_[3]{};
     RectI ocio_list_rect_{};
     std::vector<std::string> ocio_list_items_;
+
+    int tooltip_hover_key_ = 0;
+    int tooltip_suppressed_key_ = 0;
+    bool tooltip_visible_ = false;
+    int tooltip_delay_ms_ = 600;
+    std::chrono::steady_clock::time_point tooltip_hover_start_{};
 
     static constexpr int kBtnW = 40;
     static constexpr int kBtnH = 30;

@@ -43,6 +43,8 @@ private:
 
     void fit_to_window();
     void set_actual_size();
+    void fit_window_to_image();
+    void toggle_follow_image_size();
     void zoom_at(int cursor_x, int cursor_y, float factor);
     void set_channel(ChannelMode mode);
     void set_exposure(float ev);
@@ -87,6 +89,7 @@ private:
     float pan_x_ = 0.0f;
     float pan_y_ = 0.0f;
     bool fitted_ = true;
+    bool follow_image_size_ = false;
 
     float exposure_ = 0.0f;
     ChannelMode channel_ = ChannelMode::RGB;
