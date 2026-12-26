@@ -21,6 +21,80 @@ int current_mods() {
 
 } // namespace
 
+bool Window::load_window_state(int& x, int& y, int& w, int& h, bool& maximized) const {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\viewexer", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    auto read_dword = [key](const wchar_t* name, DWORD& out) -> bool {
+        DWORD type = 0;
+        DWORD sz = sizeof(out);
+        return RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&out), &sz) == ERROR_SUCCESS &&
+               type == REG_DWORD;
+    };
+    DWORD dx = 0, dy = 0, dw = 0, dh = 0, dmax = 0;
+    const bool ok = read_dword(L"WinX", dx) && read_dword(L"WinY", dy) &&
+                    read_dword(L"WinW", dw) && read_dword(L"WinH", dh);
+    read_dword(L"WinMaximized", dmax);
+    RegCloseKey(key);
+    if (!ok) return false;
+
+    x = static_cast<int>(dx);
+    y = static_cast<int>(dy);
+    w = static_cast<int>(dw);
+    h = static_cast<int>(dh);
+    maximized = (dmax != 0);
+    if (w < 320 || h < 240 || w > 16384 || h > 16384) return false;
+
+    RECT rc{x, y, x + w, y + h};
+    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) {
+        const int work_w = mi.rcWork.right - mi.rcWork.left;
+        const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+        w = std::min(w, std::max(320, work_w));
+        h = std::min(h, std::max(240, work_h));
+        if (x + w < mi.rcWork.left + 80 || x > mi.rcWork.right - 80) {
+            x = mi.rcWork.left + (work_w - w) / 2;
+        }
+        if (y < mi.rcWork.top || y > mi.rcWork.bottom - 40) {
+            y = std::clamp(y, static_cast<int>(mi.rcWork.top), std::max<int>(mi.rcWork.top, mi.rcWork.bottom - h));
+        }
+    }
+    return true;
+}
+
+void Window::save_window_state() const {
+    if (!has_normal_rect_) return;
+    const int w = normal_rect_.right - normal_rect_.left;
+    const int h = normal_rect_.bottom - normal_rect_.top;
+    if (w < 320 || h < 240) return;
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\viewexer", 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    auto write_dword = [key](const wchar_t* name, DWORD val) {
+        RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    };
+    const bool maximized = fullscreen_ ? (saved_placement_.showCmd == SW_SHOWMAXIMIZED) : is_maximized();
+    write_dword(L"WinX", static_cast<DWORD>(normal_rect_.left));
+    write_dword(L"WinY", static_cast<DWORD>(normal_rect_.top));
+    write_dword(L"WinW", static_cast<DWORD>(w));
+    write_dword(L"WinH", static_cast<DWORD>(h));
+    write_dword(L"WinMaximized", maximized ? 1u : 0u);
+    RegCloseKey(key);
+}
+
+void Window::update_normal_rect() {
+    if (!hwnd_ || fullscreen_ || is_maximized() || IsIconic(hwnd_)) return;
+    RECT rc{};
+    if (GetWindowRect(hwnd_, &rc) && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240) {
+        normal_rect_ = rc;
+        has_normal_rect_ = true;
+    }
+}
+
 bool Window::create(HINSTANCE instance, const std::wstring& title, int width, int height, WindowCallbacks cb) {
     cb_ = std::move(cb);
     width_ = width;
@@ -37,11 +111,17 @@ bool Window::create(HINSTANCE instance, const std::wstring& title, int width, in
     wc.lpszClassName = L"ViewexerWindowClass";
     RegisterClassExW(&wc);
 
-    // Center on primary monitor work area.
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    const int x = work.left + ((work.right - work.left) - width) / 2;
-    const int y = work.top + ((work.bottom - work.top) - height) / 2;
+    int x = 0, y = 0, w = width, h = height;
+    start_maximized_ = false;
+    if (!load_window_state(x, y, w, h, start_maximized_)) {
+        // Center on primary monitor work area.
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        x = work.left + ((work.right - work.left) - w) / 2;
+        y = work.top + ((work.bottom - work.top) - h) / 2;
+    }
+    normal_rect_ = {x, y, x + w, y + h};
+    has_normal_rect_ = true;
 
     const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     hwnd_ = CreateWindowExW(
@@ -49,7 +129,7 @@ bool Window::create(HINSTANCE instance, const std::wstring& title, int width, in
         wc.lpszClassName,
         title.c_str(),
         style,
-        x, y, width, height,
+        x, y, w, h,
         nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
 
@@ -70,7 +150,7 @@ bool Window::create(HINSTANCE instance, const std::wstring& title, int width, in
 }
 
 void Window::show() {
-    ShowWindow(hwnd_, SW_SHOW);
+    ShowWindow(hwnd_, start_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(hwnd_);
 }
 
@@ -215,9 +295,14 @@ LRESULT Window::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         return HTCLIENT;
     }
 
+    case WM_MOVE:
+        update_normal_rect();
+        return 0;
+
     case WM_SIZE:
         width_ = std::max<int>(LOWORD(lp), 1);
         height_ = std::max<int>(HIWORD(lp), 1);
+        update_normal_rect();
         if (cb_.on_resize) cb_.on_resize(width_, height_);
         return 0;
 
@@ -294,6 +379,12 @@ LRESULT Window::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         if (cb_.on_paint) cb_.on_paint();
         return 0;
     }
+
+    case WM_CLOSE:
+        update_normal_rect();
+        save_window_state();
+        DestroyWindow(hwnd_);
+        return 0;
 
     case WM_DESTROY:
         PostQuitMessage(0);

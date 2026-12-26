@@ -45,12 +45,18 @@ public:
 private:
     static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT wnd_proc(UINT msg, WPARAM wp, LPARAM lp);
+    bool load_window_state(int& x, int& y, int& w, int& h, bool& maximized) const;
+    void save_window_state() const;
+    void update_normal_rect();
 
     HWND hwnd_ = nullptr;
     int width_ = 1280;
     int height_ = 720;
     bool tracking_mouse_ = false;
     bool fullscreen_ = false;
+    bool start_maximized_ = false;
+    bool has_normal_rect_ = false;
+    RECT normal_rect_{};
     WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
     WindowCallbacks cb_;
 };

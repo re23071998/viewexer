@@ -34,6 +34,10 @@ private:
     bool ensure_color_manager();
     void apply_auto_color_routing();
     void rebuild_ocio_shader();
+    void toggle_ocio_enabled();
+    void set_ocio_input_space(const std::string& space);
+    void set_ocio_display(const std::string& display);
+    void set_ocio_view(const std::string& view);
     void cycle_ocio_view(int delta);
     void cycle_ocio_input_space(int delta);
 
@@ -46,6 +50,8 @@ private:
 
     bool screen_to_image(int sx, int sy, int& out_ix, int& out_iy) const;
     std::vector<std::string> build_stats_lines() const;
+    std::vector<HudMetaSection> build_info_sections() const;
+    const HudHistogram& get_or_build_histogram();
 
     void on_resize(int w, int h);
     void on_mouse_move(int x, int y, int mods);
@@ -98,6 +104,12 @@ private:
     std::string toast_text_;
     std::chrono::steady_clock::time_point toast_start_{};
     bool toast_active_ = false;
+
+    const ImageData* hist_image_ = nullptr;
+    size_t hist_layer_ = 0;
+    size_t hist_frame_ = 0;
+    float hist_exposure_ = 0.0f;
+    HudHistogram hist_cache_{};
 };
 
 } // namespace viewexer

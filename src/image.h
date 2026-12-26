@@ -40,10 +40,39 @@ struct AnimFrame {
     int delay_ms = 100;                     // Frame duration in milliseconds
 };
 
+struct ExifData {
+    std::string camera;         // Make + Model (deduplicated)
+    std::string lens;           // LensModel
+    std::string date_taken;     // YYYY-MM-DD HH:MM:SS
+    std::string exposure_time;  // e.g. "1/250 s"
+    std::string aperture;       // e.g. "f/2.8"
+    std::string iso;               // e.g. "ISO 400"
+    std::string focal_length;      // e.g. "35 mm"
+    std::string focal_length_35mm; // e.g. "52 mm"
+    std::string exposure_bias;     // e.g. "-0.3 EV"
+    std::string flash;          // e.g. "Fired" / "Did not fire"
+    std::string metering;       // e.g. "Pattern"
+    std::string white_balance;  // e.g. "Auto"
+    std::string software;
+    std::string artist;
+    std::string copyright;
+
+    bool empty() const {
+        return camera.empty() && lens.empty() && date_taken.empty() &&
+               exposure_time.empty() && aperture.empty() && iso.empty() &&
+               focal_length.empty() && focal_length_35mm.empty() &&
+               exposure_bias.empty() && flash.empty() &&
+               metering.empty() && white_balance.empty() && software.empty() &&
+               artist.empty() && copyright.empty();
+    }
+};
+
 struct ImageData {
     std::filesystem::path path;
     int width = 0;
     int height = 0;
+    int dpi_x = 0;
+    int dpi_y = 0;
     int source_channels = 0;
     int bit_depth = 8;
     bool is_float = false;
@@ -53,6 +82,7 @@ struct ImageData {
     std::string format_name;
     std::string compression_name;
     std::string detected_colorspace; // e.g. "ACEScg", "ACES2065-1", "Linear Rec.709", ""
+    ExifData exif;
 
     // Standard 8-bit stills use u8_rgba (4 bytes/px).
     std::vector<uint8_t> u8_rgba;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numeric>
 
 namespace viewexer {
 
@@ -62,17 +63,24 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     hcb.on_minimize = [this]() { window_.minimize(); };
     hcb.on_toggle_maximize = [this]() { window_.toggle_maximize(); };
     hcb.on_close = [this]() { window_.close(); };
+    hcb.on_open_file = [this]() { open_file_dialog(); };
     hcb.on_prev_image = [this]() {
         if (folder_.step_prev()) load_current_folder_image(false);
     };
     hcb.on_next_image = [this]() {
         if (folder_.step_next()) load_current_folder_image(false);
     };
+    hcb.on_zoom_fit = [this]() { fit_to_window(); };
+    hcb.on_zoom_actual = [this]() { set_actual_size(); };
     hcb.on_toggle_fullscreen = [this]() {
         window_.toggle_fullscreen();
         window_.request_redraw();
     };
     hcb.on_channel_change = [this](ChannelMode m) { set_channel(m); };
+    hcb.on_ocio_toggle = [this]() { toggle_ocio_enabled(); };
+    hcb.on_ocio_set_input = [this](const std::string& s) { set_ocio_input_space(s); };
+    hcb.on_ocio_set_display = [this](const std::string& d) { set_ocio_display(d); };
+    hcb.on_ocio_set_view = [this](const std::string& v) { set_ocio_view(v); };
     hud_.init(std::move(hcb));
 
     if (initial_file && !initial_file->empty()) {
@@ -170,9 +178,7 @@ void App::load_current_folder_image(bool autofit) {
     renderer_.upload_image(*image_, active_layer_);
     apply_auto_color_routing();
 
-    if (autofit) {
-        window_.autofit_to_image(image_->width, image_->height);
-    }
+    (void)autofit;
     fit_to_window();
 
     window_.set_title(image_->path.filename().wstring() + L" - viewexer");
@@ -286,6 +292,59 @@ void App::rebuild_ocio_shader() {
         ocio_enabled_ = false;
         show_toast("OCIO shader compile failed (fallback sRGB)");
     }
+}
+
+void App::toggle_ocio_enabled() {
+    if (!ensure_color_manager()) return;
+    ocio_enabled_ = !ocio_enabled_;
+    if (ocio_enabled_) {
+        if (ocio_input_space_.empty() && image_) {
+            ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+        }
+        rebuild_ocio_shader();
+        show_toast("OCIO: ON (" + ocio_input_space_ + " -> " + ocio_view_ + ")");
+    } else {
+        renderer_.clear_ocio_shader();
+        show_toast("OCIO: OFF");
+    }
+    window_.request_redraw();
+}
+
+void App::set_ocio_input_space(const std::string& space) {
+    if (!ensure_color_manager() || space.empty()) return;
+    ocio_input_space_ = space;
+    ocio_enabled_ = true;
+    rebuild_ocio_shader();
+    show_toast("OCIO Input: " + ocio_input_space_);
+    window_.request_redraw();
+}
+
+void App::set_ocio_display(const std::string& display) {
+    if (!ensure_color_manager() || display.empty()) return;
+    ocio_display_ = display;
+    const auto views = color_mgr_.views_for_display(ocio_display_);
+    if (!views.empty() && std::find(views.begin(), views.end(), ocio_view_) == views.end()) {
+        ocio_view_ = views.front();
+    }
+    if (ocio_input_space_.empty() && image_) {
+        ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+    }
+    ocio_enabled_ = true;
+    rebuild_ocio_shader();
+    show_toast("OCIO Display: " + ocio_display_ + " / " + ocio_view_);
+    window_.request_redraw();
+}
+
+void App::set_ocio_view(const std::string& view) {
+    if (!ensure_color_manager() || view.empty()) return;
+    ocio_view_ = view;
+    if (ocio_input_space_.empty() && image_) {
+        ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+    }
+    ocio_enabled_ = true;
+    rebuild_ocio_shader();
+    show_toast("OCIO View: " + ocio_display_ + " / " + ocio_view_);
+    window_.request_redraw();
 }
 
 void App::cycle_ocio_view(int delta) {
@@ -478,6 +537,281 @@ std::vector<std::string> App::build_stats_lines() const {
     return lines;
 }
 
+std::vector<HudMetaSection> App::build_info_sections() const {
+    std::vector<HudMetaSection> sections;
+    if (!image_) return sections;
+
+    auto fmt_bytes = [](uint64_t bytes) -> std::string {
+        char b[48];
+        if (bytes < 1024ULL) {
+            std::snprintf(b, sizeof(b), "%llu B", static_cast<unsigned long long>(bytes));
+        } else if (bytes < 1024ULL * 1024ULL) {
+            std::snprintf(b, sizeof(b), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+        } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+            std::snprintf(b, sizeof(b), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+        } else {
+            std::snprintf(b, sizeof(b), "%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+        }
+        return b;
+    };
+
+    // --- FILE ---
+    HudMetaSection file_sec{};
+    file_sec.title = "FILE";
+    file_sec.rows.push_back({"Name", path_to_utf8(image_->path.filename())});
+    if (image_->path.has_parent_path()) {
+        file_sec.rows.push_back({"Folder", path_to_utf8(image_->path.parent_path())});
+    }
+    if (image_->file_size > 0) {
+        file_sec.rows.push_back({"Size", fmt_bytes(image_->file_size)});
+    }
+    if (folder_.count() > 0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%zu / %zu", folder_.current_index() + 1, folder_.count());
+        file_sec.rows.push_back({"Index", buf});
+    }
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(image_->path.c_str(), GetFileExInfoStandard, &fad)) {
+            FILETIME local_ft{};
+            SYSTEMTIME st{};
+            if (FileTimeToLocalFileTime(&fad.ftLastWriteTime, &local_ft) &&
+                FileTimeToSystemTime(&local_ft, &st)) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u",
+                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+                file_sec.rows.push_back({"Modified", buf});
+            }
+        }
+    }
+    sections.push_back(std::move(file_sec));
+
+    // --- IMAGE ---
+    HudMetaSection img_sec{};
+    img_sec.title = "IMAGE";
+    {
+        std::string fmt = image_->format_name;
+        if (!image_->compression_name.empty()) {
+            fmt += " (" + image_->compression_name + ")";
+        }
+        img_sec.rows.push_back({"Format", fmt});
+    }
+    {
+        char buf[64];
+        const double mp = (static_cast<double>(image_->width) * image_->height) / 1'000'000.0;
+        if (mp >= 0.1) {
+            std::snprintf(buf, sizeof(buf), "%d x %d (%.1f MP)", image_->width, image_->height, mp);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%d x %d", image_->width, image_->height);
+        }
+        img_sec.rows.push_back({"Dimensions", buf});
+    }
+    if (image_->dpi_x > 0) {
+        char buf[32];
+        if (image_->dpi_y > 0 && image_->dpi_y != image_->dpi_x) {
+            std::snprintf(buf, sizeof(buf), "%d x %d dpi", image_->dpi_x, image_->dpi_y);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%d dpi", image_->dpi_x);
+        }
+        img_sec.rows.push_back({"Resolution", buf});
+    }
+    if (image_->width > 0 && image_->height > 0) {
+        const int g = std::gcd(image_->width, image_->height);
+        const int rw = image_->width / g;
+        const int rh = image_->height / g;
+        char buf[32];
+        if (rw <= 32 && rh <= 32) {
+            std::snprintf(buf, sizeof(buf), "%d:%d", rw, rh);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.2f:1",
+                          static_cast<double>(image_->width) / static_cast<double>(image_->height));
+        }
+        img_sec.rows.push_back({"Aspect", buf});
+    }
+    {
+        int depth = image_->bit_depth;
+        if (const auto* layer = image_->get_layer(active_layer_)) {
+            depth = layer->is_half ? 16 : 32;
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%d-bit %s", depth, image_->is_float ? "float" : "int");
+        img_sec.rows.push_back({"Bit Depth", buf});
+    }
+    {
+        const int ch = image_->source_channels;
+        char buf[32];
+        const char* desc = (ch == 4) ? "RGBA" : (ch == 3) ? "RGB" : (ch == 2) ? "Gray+A" : (ch == 1) ? "Gray" : "";
+        if (*desc) {
+            std::snprintf(buf, sizeof(buf), "%d (%s)", ch, desc);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%d", ch);
+        }
+        img_sec.rows.push_back({"Channels", buf});
+    }
+    {
+        const double mib = static_cast<double>(image_->memory_bytes()) / (1024.0 * 1024.0);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.1f MiB", mib);
+        img_sec.rows.push_back({"Memory", buf});
+    }
+    if (image_->is_float && image_->layer_count() > 0) {
+        const auto* layer = image_->get_layer(active_layer_);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%s (%zu/%zu)%s",
+                      layer ? layer->name.c_str() : "RGBA",
+                      active_layer_ + 1, image_->layer_count(),
+                      (layer && layer->is_data) ? " [Data]" : "");
+        img_sec.rows.push_back({"Layer", buf});
+    }
+    if (image_->is_animated()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%zu / %zu (%d ms)%s",
+                      anim_frame_ + 1, image_->frames.size(),
+                      image_->frames[anim_frame_].delay_ms,
+                      anim_paused_ ? " [Paused]" : "");
+        img_sec.rows.push_back({"Animation", buf});
+    }
+    sections.push_back(std::move(img_sec));
+
+    // --- EXIF ---
+    if (!image_->exif.empty()) {
+        const auto& ex = image_->exif;
+        HudMetaSection exif_sec{};
+        exif_sec.title = "EXIF";
+        auto add_if = [&](const char* lbl, const std::string& val) {
+            if (!val.empty()) exif_sec.rows.push_back({lbl, val});
+        };
+        add_if("Camera", ex.camera);
+        add_if("Lens", ex.lens);
+        add_if("Taken", ex.date_taken);
+        add_if("Focal", ex.focal_length);
+        add_if("35mm Focal", ex.focal_length_35mm);
+        add_if("Aperture", ex.aperture);
+        add_if("Shutter", ex.exposure_time);
+        add_if("ISO", ex.iso);
+        add_if("Exp. Bias", ex.exposure_bias);
+        add_if("Flash", ex.flash);
+        add_if("Metering", ex.metering);
+        add_if("WB", ex.white_balance);
+        add_if("Software", ex.software);
+        add_if("Artist", ex.artist);
+        add_if("Copyright", ex.copyright);
+        if (!exif_sec.rows.empty()) {
+            sections.push_back(std::move(exif_sec));
+        }
+    }
+
+    // --- COLOR & VIEW ---
+    HudMetaSection view_sec{};
+    view_sec.title = "COLOR & VIEW";
+    if (ocio_enabled_ && !image_->is_layer_data(active_layer_)) {
+        view_sec.rows.push_back({"Input", ocio_input_space_});
+        view_sec.rows.push_back({"View", ocio_display_ + " / " + ocio_view_});
+    } else if (image_->is_layer_data(active_layer_)) {
+        view_sec.rows.push_back({"Color", "Raw (Data bypass)"});
+    } else if (!image_->detected_colorspace.empty()) {
+        view_sec.rows.push_back({"Color", image_->detected_colorspace});
+    } else {
+        view_sec.rows.push_back({"Color", "Direct (sRGB)"});
+    }
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.0f%%%s", zoom_ * 100.0f, fitted_ ? " (Fit)" : "");
+        view_sec.rows.push_back({"Zoom", buf});
+    }
+    if (image_->is_float || std::fabs(exposure_) > 1e-4f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%+.2f EV", exposure_);
+        view_sec.rows.push_back({"Exposure", buf});
+    }
+    view_sec.rows.push_back({"Channel", channel_name(channel_)});
+    sections.push_back(std::move(view_sec));
+
+    return sections;
+}
+
+const HudHistogram& App::get_or_build_histogram() {
+    if (!image_ || !image_->valid()) {
+        hist_image_ = nullptr;
+        hist_cache_.valid = false;
+        return hist_cache_;
+    }
+
+    const bool same_key = (hist_image_ == image_.get()) &&
+                          (hist_layer_ == active_layer_) &&
+                          (hist_frame_ == anim_frame_) &&
+                          (!image_->is_float || std::fabs(hist_exposure_ - exposure_) < 1e-4f);
+    if (same_key && hist_cache_.valid) {
+        return hist_cache_;
+    }
+
+    hist_image_ = image_.get();
+    hist_layer_ = active_layer_;
+    hist_frame_ = anim_frame_;
+    hist_exposure_ = exposure_;
+    hist_cache_ = {};
+
+    const int w = image_->width;
+    const int h = image_->height;
+    const uint64_t total_px = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    const int step = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(total_px) / 250000.0)));
+
+    uint32_t cr[256]{}, cg[256]{}, cb[256]{};
+
+    if (!image_->is_float) {
+        const auto& px = image_->is_animated()
+                             ? image_->frames[anim_frame_ < image_->frames.size() ? anim_frame_ : 0].u8_rgba
+                             : image_->u8_rgba;
+        if (px.size() >= total_px * 4) {
+            for (int y = 0; y < h; y += step) {
+                const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+                for (int x = 0; x < w; x += step) {
+                    const size_t i = row_off + static_cast<size_t>(x) * 4;
+                    ++cr[px[i]];
+                    ++cg[px[i + 1]];
+                    ++cb[px[i + 2]];
+                }
+            }
+        }
+    } else {
+        const bool is_data = image_->is_layer_data(active_layer_);
+        const float gain = is_data ? 1.0f : std::exp2(exposure_);
+        auto to_bin = [&](float v) -> int {
+            v = std::clamp(v * gain, 0.0f, 1.0f);
+            if (!is_data) v = std::pow(v, 1.0f / 2.2f);
+            return std::clamp(static_cast<int>(v * 255.0f + 0.5f), 0, 255);
+        };
+        float rgba[4]{};
+        for (int y = 0; y < h; y += step) {
+            for (int x = 0; x < w; x += step) {
+                if (image_->sample_pixel(x, y, active_layer_, rgba)) {
+                    ++cr[to_bin(rgba[0])];
+                    ++cg[to_bin(rgba[1])];
+                    ++cb[to_bin(rgba[2])];
+                }
+            }
+        }
+    }
+
+    uint32_t peak = 0;
+    for (int i = 1; i < 255; ++i) {
+        peak = std::max(peak, std::max(cr[i], std::max(cg[i], cb[i])));
+    }
+    if (peak == 0) {
+        peak = std::max({cr[0], cg[0], cb[0], cr[255], cg[255], cb[255]});
+    }
+    if (peak > 0) {
+        const float inv = 1.0f / static_cast<float>(peak);
+        for (int i = 0; i < 256; ++i) {
+            hist_cache_.r[i] = std::min(1.0f, static_cast<float>(cr[i]) * inv);
+            hist_cache_.g[i] = std::min(1.0f, static_cast<float>(cg[i]) * inv);
+            hist_cache_.b[i] = std::min(1.0f, static_cast<float>(cb[i]) * inv);
+        }
+        hist_cache_.valid = true;
+    }
+    return hist_cache_;
+}
+
 void App::on_resize(int w, int h) {
     renderer_.resize(w, h);
     if (fitted_ && image_) {
@@ -518,15 +852,12 @@ void App::on_lbutton_down(int x, int y, int mods) {
         return;
     }
 
-    const bool alt_held = (mods & 4) != 0;
-    const bool fits_inside = !image_ ||
-        (image_->width * zoom_ <= window_.width() + 1.0f &&
-         image_->height * zoom_ <= window_.height() + 1.0f);
-
-    if (alt_held || fits_inside) {
+    if (y >= 0 && y < HudOverlay::top_bar_height()) {
         window_.begin_drag_move();
         return;
     }
+
+    if (!image_) return;
 
     panning_ = true;
     drag_last_x_ = x;
@@ -547,7 +878,16 @@ void App::on_lbutton_dblclk(int x, int y) {
     if (hud_.is_pointer_over_hud(x, y, window_.width(), window_.height())) {
         return;
     }
-    window_.toggle_fullscreen();
+    if (y >= 0 && y < HudOverlay::top_bar_height()) {
+        window_.toggle_maximize();
+        return;
+    }
+    if (!image_) return;
+    if (fitted_) {
+        set_actual_size();
+    } else {
+        fit_to_window();
+    }
 }
 
 void App::on_mouse_wheel(int x, int y, int delta, int mods) {
@@ -625,7 +965,11 @@ void App::on_key_down(UINT vk, int mods) {
         cycle_ocio_view(shift ? -1 : 1);
         break;
     case 'I':
-        show_stats_ = !show_stats_;
+        hud_.toggle_info();
+        window_.request_redraw();
+        break;
+    case 'H':
+        hud_.toggle_histogram();
         window_.request_redraw();
         break;
     case 'F':
@@ -693,7 +1037,38 @@ void App::render_frame() {
     hs.is_fullscreen = window_.is_fullscreen();
     if (image_) {
         hs.filename = path_to_utf8(image_->path.filename());
+        hs.format_name = image_->format_name;
+        hs.bit_depth = image_->bit_depth;
+        hs.is_float = image_->is_float;
+        if (const auto* layer = image_->get_layer(active_layer_)) {
+            hs.bit_depth = layer->is_half ? 16 : 32;
+        }
+        hs.img_width = image_->width;
+        hs.img_height = image_->height;
+        hs.file_size = image_->file_size;
+        if (hud_.is_info_open()) {
+            hs.info_sections = build_info_sections();
+        }
+        if (hud_.is_histogram_open()) {
+            hs.histogram = get_or_build_histogram();
+        }
+        if (hud_.is_ocio_open()) {
+            if (ensure_color_manager()) {
+                if (ocio_input_space_.empty()) {
+                    ocio_input_space_ = color_mgr_.resolve_auto_input_space(*image_);
+                }
+                hs.ocio.available = true;
+                hs.ocio.config_name = color_mgr_.config_name();
+                hs.ocio.input_space = ocio_input_space_;
+                hs.ocio.display = ocio_display_;
+                hs.ocio.view = ocio_view_;
+                hs.ocio.input_spaces = color_mgr_.color_spaces();
+                hs.ocio.displays = color_mgr_.displays();
+                hs.ocio.views = color_mgr_.views_for_display(ocio_display_);
+            }
+        }
     }
+    hs.ocio.enabled = ocio_enabled_;
     hs.channel = channel_;
 
     const bool draw_hud = hud_.has_visible_content(hs);

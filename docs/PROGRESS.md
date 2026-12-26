@@ -8,7 +8,7 @@
 | **M2 — EXR & Texture Inspector** | Done | Multithreaded OpenEXR 16F/32F multi-layer loader, native `RGBA16F` GPU path, cursor linear/display pixel inspector, `I` stats HUD |
 | **M3 — OpenColorIO GPU Pipeline** | Done | Auto-detected Maya 2026 OCIO config (`Maya_2022_update1_default`), filename/header auto-routing, HLSL DX11 + `D3DReflect` LUT binding & shader cache |
 | **M4 — Speed & Polish (Engine)** | Done | Bounded 512 MiB async `idx ± 1` preloader, 8K EXR ~312 ms multithreaded decode |
-| **UI Refinement** | Next | Finalize HUD layout/controls once UI direction is chosen |
+| **UI Refinement** | In Progress | Floating Info/Histogram/OCIO panels, hover HUD, pure-black canvas, top-bar drag, and window state persistence |
 
 ---
 
@@ -69,3 +69,19 @@
   - **`.svg`** (vector rasterization via bundled `nanosvg`, crisp ≥1024px scaling for small icons, capped at 4096px)
 - Precompiled the 3 base HLSL shaders (`src/shaders/quad_vs.hlsl`, `image_ps.hlsl`, `hud_ps.hlsl`) at build time via Windows SDK `fxc` and added `/DELAYLOAD:d3dcompiler_47.dll` so `d3dcompiler_47.dll` only loads when OpenColorIO compiles a dynamic shader.
 - Replaced HUD with a clean mpv-style hover bottom overlay (left: Prev/Next buttons + filename; right: Blender viewport-shading style `RGB|R|G|B|A` segmented switch + space + Fullscreen button) alongside the top-right 40×30 hover window buttons; removed previous BUI OSC widgets, toasts, and stats box.
+
+### 2026-12-26
+- **HUD & Bottom Bar Overhaul (`src/hud.h`, `src/hud.cpp`)**:
+  - Moved Prev/Next navigation to side-edge hover pills (`36×56`) and added progressive brief metadata (`Format | Bit depth | Dimensions | File size`) beside the clickable filename on the bottom bar.
+  - Added **Zoom Fit**, **Actual Size (1:1)**, **Histogram**, and **OCIO** buttons on the right side of the bottom bar; aligned `OCIO` and `[RGB|R|G|B|A]` labels vertically via exact glyph ink-bound centering (`BUI_text_prepare` + `BUI_text_run_mask`).
+  - Restored the centered **Open Image** button and `Drop an image here or press Ctrl+O` prompt on the empty window.
+- **Image Info Panel, EXIF & DPI (`src/image.h`, `src/loader.cpp`, `src/app.cpp`, `src/hud.cpp`)**:
+  - Added scrollable left-side **Image Info** panel (`I` or clicking filename) with `FILE`, `IMAGE`, and `EXIF` sections.
+  - Added EXIF `Make`/`Model` deduplication, full EXIF `Flash` (`0x9209`) bitmask decoding, DPI extraction (EXIF/TIFF, JPEG JFIF, PNG `pHYs`), and dedicated **35mm Focal** (`0xA405`) row.
+- **Right-Side Histogram & OCIO Panels (`src/hud.h`, `src/hud.cpp`, `src/app.h`, `src/app.cpp`)**:
+  - Added cached RGB histogram (`App::get_or_build_histogram()`) in a dedicated bottom-right **Histogram** panel (`H` or bottom-bar icon) with zero inner padding and rounded-corner clipping.
+  - Added bottom-right **OCIO** panel (stacking above Histogram when both are open) with `ON`/`OFF` toggle and floating scrollable popup menus for **Input**, **Display**, and **View** that don't resize the panel.
+- **Canvas, Controls & Window Persistence (`src/renderer.cpp`, `src/app.cpp`, `src/window.h`, `src/window.cpp`)**:
+  - Set canvas clear background to pure black (`#000000`).
+  - Restricted window dragging to the top `30 px` strip matching the window button height (`kBtnH`), enabled unrestricted image panning at any zoom level, and mapped canvas double-click to toggle between **Actual Size (1:1)** and **Fit** (top-strip double-click toggles maximize).
+  - Added Registry-backed window size, position, and maximized-state persistence (`HKCU\Software\viewexer`) with monitor work-area clamping, and stopped `autofit_to_image` from overriding saved window geometry.

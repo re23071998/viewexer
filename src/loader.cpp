@@ -965,6 +965,400 @@ std::string format_label_from_ext(const std::wstring& ext) {
     return "IMAGE";
 }
 
+std::string trim_exif_str(std::string s) {
+    while (!s.empty() && (s.back() == '\0' || s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.pop_back();
+    }
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+    if (start > 0) s.erase(0, start);
+    return s;
+}
+
+bool starts_with_icase(const std::string& str, const std::string& prefix) {
+    if (prefix.empty() || str.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(str[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+void parse_tiff_exif(const uint8_t* tiff, size_t len, ExifData& out, int& dpi_x, int& dpi_y) {
+    if (!tiff || len < 8) return;
+    bool le = false;
+    if (tiff[0] == 'I' && tiff[1] == 'I') le = true;
+    else if (tiff[0] == 'M' && tiff[1] == 'M') le = false;
+    else return;
+
+    auto r16 = [&](size_t off) -> uint16_t {
+        if (off + 2 > len) return 0;
+        return le ? static_cast<uint16_t>(tiff[off] | (tiff[off + 1] << 8))
+                  : static_cast<uint16_t>((tiff[off] << 8) | tiff[off + 1]);
+    };
+    auto r32 = [&](size_t off) -> uint32_t {
+        if (off + 4 > len) return 0;
+        return le ? (static_cast<uint32_t>(tiff[off]) |
+                     (static_cast<uint32_t>(tiff[off + 1]) << 8) |
+                     (static_cast<uint32_t>(tiff[off + 2]) << 16) |
+                     (static_cast<uint32_t>(tiff[off + 3]) << 24))
+                  : ((static_cast<uint32_t>(tiff[off]) << 24) |
+                     (static_cast<uint32_t>(tiff[off + 1]) << 16) |
+                     (static_cast<uint32_t>(tiff[off + 2]) << 8) |
+                     static_cast<uint32_t>(tiff[off + 3]));
+    };
+
+    if (r16(2) != 42) return;
+
+    std::string make, model, date_fallback;
+    double focal_mm = 0.0;
+    uint32_t focal_35 = 0;
+    uint32_t exif_ifd_off = 0;
+    double x_res = 0.0, y_res = 0.0;
+    uint32_t res_unit = 2;
+
+    auto read_ascii = [&](uint32_t count, size_t val_field_off) -> std::string {
+        if (count == 0 || count > 4096) return {};
+        size_t data_off = (count <= 4) ? val_field_off : static_cast<size_t>(r32(val_field_off));
+        if (data_off + count > len) return {};
+        const char* p = reinterpret_cast<const char*>(tiff + data_off);
+        size_t n = 0;
+        while (n < count && p[n] != '\0') ++n;
+        return trim_exif_str(std::string(p, n));
+    };
+
+    auto read_u32_val = [&](uint16_t type, size_t val_field_off, uint32_t& v) -> bool {
+        if (type == 3) { v = r16(val_field_off); return true; }
+        if (type == 4) { v = r32(val_field_off); return true; }
+        return false;
+    };
+
+    auto read_rational = [&](uint16_t type, size_t val_field_off, double& v, uint32_t& num_out, uint32_t& den_out) -> bool {
+        if (type != 5) return false;
+        const size_t off = static_cast<size_t>(r32(val_field_off));
+        if (off + 8 > len) return false;
+        const uint32_t num = r32(off);
+        const uint32_t den = r32(off + 4);
+        if (den == 0) return false;
+        num_out = num;
+        den_out = den;
+        v = static_cast<double>(num) / static_cast<double>(den);
+        return true;
+    };
+
+    auto read_srational = [&](uint16_t type, size_t val_field_off, double& v) -> bool {
+        if (type != 10) return false;
+        const size_t off = static_cast<size_t>(r32(val_field_off));
+        if (off + 8 > len) return false;
+        const int32_t num = static_cast<int32_t>(r32(off));
+        const int32_t den = static_cast<int32_t>(r32(off + 4));
+        if (den == 0) return false;
+        v = static_cast<double>(num) / static_cast<double>(den);
+        return true;
+    };
+
+    auto fmt_exif_date = [](std::string s) -> std::string {
+        if (s.size() >= 10 && s[4] == ':' && s[7] == ':') {
+            s[4] = '-';
+            s[7] = '-';
+        }
+        return s;
+    };
+
+    auto parse_ifd = [&](size_t ifd_off, bool is_exif) {
+        if (ifd_off == 0 || ifd_off + 2 > len) return;
+        const uint16_t entries = r16(ifd_off);
+        if (entries > 512) return;
+        for (uint16_t i = 0; i < entries; ++i) {
+            const size_t e = ifd_off + 2 + static_cast<size_t>(i) * 12;
+            if (e + 12 > len) break;
+            const uint16_t tag = r16(e);
+            const uint16_t type = r16(e + 2);
+            const uint32_t count = r32(e + 4);
+            const size_t voff = e + 8;
+
+            if (!is_exif) {
+                if (tag == 0x010F && type == 2) make = read_ascii(count, voff);
+                else if (tag == 0x0110 && type == 2) model = read_ascii(count, voff);
+                else if (tag == 0x011A) { uint32_t n = 0, d = 0; read_rational(type, voff, x_res, n, d); }
+                else if (tag == 0x011B) { uint32_t n = 0, d = 0; read_rational(type, voff, y_res, n, d); }
+                else if (tag == 0x0128) read_u32_val(type, voff, res_unit);
+                else if (tag == 0x0131 && type == 2) out.software = read_ascii(count, voff);
+                else if (tag == 0x0132 && type == 2) date_fallback = fmt_exif_date(read_ascii(count, voff));
+                else if (tag == 0x013B && type == 2) out.artist = read_ascii(count, voff);
+                else if (tag == 0x8298 && type == 2) out.copyright = read_ascii(count, voff);
+                else if (tag == 0x8769) read_u32_val(type, voff, exif_ifd_off);
+            } else {
+                if (tag == 0x829A) {
+                    double v = 0.0; uint32_t num = 0, den = 0;
+                    if (read_rational(type, voff, v, num, den) && v > 0.0) {
+                        char buf[32];
+                        if (v < 0.995) {
+                            const int inv = std::max(1, static_cast<int>(std::llround(1.0 / v)));
+                            std::snprintf(buf, sizeof(buf), "1/%d s", inv);
+                        } else if (std::fabs(v - std::round(v)) < 0.05) {
+                            std::snprintf(buf, sizeof(buf), "%.0f s", std::round(v));
+                        } else {
+                            std::snprintf(buf, sizeof(buf), "%.1f s", v);
+                        }
+                        out.exposure_time = buf;
+                    }
+                } else if (tag == 0x829D) {
+                    double v = 0.0; uint32_t num = 0, den = 0;
+                    if (read_rational(type, voff, v, num, den) && v > 0.0) {
+                        char buf[32];
+                        if (std::fabs(v - std::round(v)) < 0.05 && v >= 8.0) {
+                            std::snprintf(buf, sizeof(buf), "f/%.0f", std::round(v));
+                        } else {
+                            std::snprintf(buf, sizeof(buf), "f/%.1f", v);
+                        }
+                        out.aperture = buf;
+                    }
+                } else if ((tag == 0x8827 || tag == 0x8832) && out.iso.empty()) {
+                    uint32_t v = 0;
+                    if (read_u32_val(type, voff, v) && v > 0) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "ISO %u", v);
+                        out.iso = buf;
+                    }
+                } else if (tag == 0x9003 && type == 2) {
+                    out.date_taken = fmt_exif_date(read_ascii(count, voff));
+                } else if (tag == 0x9004 && type == 2 && out.date_taken.empty()) {
+                    out.date_taken = fmt_exif_date(read_ascii(count, voff));
+                } else if (tag == 0x9204) {
+                    double v = 0.0;
+                    if (read_srational(type, voff, v)) {
+                        char buf[32];
+                        if (std::fabs(v) < 0.05) {
+                            std::snprintf(buf, sizeof(buf), "0 EV");
+                        } else {
+                            std::snprintf(buf, sizeof(buf), "%+.1f EV", v);
+                        }
+                        out.exposure_bias = buf;
+                    }
+                } else if (tag == 0x9207) {
+                    uint32_t v = 0;
+                    if (read_u32_val(type, voff, v)) {
+                        switch (v) {
+                        case 1: out.metering = "Average"; break;
+                        case 2: out.metering = "Center-weighted"; break;
+                        case 3: out.metering = "Spot"; break;
+                        case 4: out.metering = "Multi-spot"; break;
+                        case 5: out.metering = "Pattern"; break;
+                        case 6: out.metering = "Partial"; break;
+                        default: break;
+                        }
+                    }
+                } else if (tag == 0x9209) {
+                    uint32_t v = 0;
+                    if (read_u32_val(type, voff, v)) {
+                        if (v & 0x20u) {
+                            out.flash = "No flash function";
+                        } else {
+                            std::string s = (v & 1u) ? "Fired" : "Did not fire";
+                            const uint32_t mode = (v >> 3) & 3u;
+                            if (mode == 1) s += ", compulsory";
+                            else if (mode == 2) s += ", suppressed";
+                            else if (mode == 3) s += ", auto";
+                            const uint32_t ret = (v >> 1) & 3u;
+                            if (ret == 2) s += ", no return";
+                            else if (ret == 3) s += ", strobe return";
+                            if (v & 0x40u) s += ", red-eye";
+                            out.flash = std::move(s);
+                        }
+                    }
+                } else if (tag == 0x920A) {
+                    double v = 0.0; uint32_t num = 0, den = 0;
+                    if (read_rational(type, voff, v, num, den) && v > 0.0) {
+                        focal_mm = v;
+                    }
+                } else if (tag == 0xA403) {
+                    uint32_t v = 0;
+                    if (read_u32_val(type, voff, v)) {
+                        if (v == 0) out.white_balance = "Auto";
+                        else if (v == 1) out.white_balance = "Manual";
+                    }
+                } else if (tag == 0xA405) {
+                    uint32_t v = 0;
+                    if (read_u32_val(type, voff, v) && v > 0) focal_35 = v;
+                } else if (tag == 0xA434 && type == 2) {
+                    out.lens = read_ascii(count, voff);
+                }
+            }
+        }
+    };
+
+    const uint32_t ifd0_off = r32(4);
+    parse_ifd(ifd0_off, false);
+    if (exif_ifd_off != 0) {
+        parse_ifd(exif_ifd_off, true);
+    }
+
+    if (res_unit == 2 || res_unit == 3) {
+        const double scale = (res_unit == 3) ? 2.54 : 1.0;
+        if (x_res > 0.0) dpi_x = std::max(1, static_cast<int>(std::llround(x_res * scale)));
+        if (y_res > 0.0) dpi_y = std::max(1, static_cast<int>(std::llround(y_res * scale)));
+    }
+
+    if (!model.empty()) {
+        std::string make_first = make;
+        const size_t sp = make_first.find(' ');
+        if (sp != std::string::npos) make_first.resize(sp);
+        const bool model_has_make = !make.empty() &&
+            (starts_with_icase(model, make) ||
+             (make_first.size() >= 3 && starts_with_icase(model, make_first)));
+        out.camera = (!make.empty() && !model_has_make) ? (make + " " + model) : model;
+    } else if (!make.empty()) {
+        out.camera = make;
+    }
+    if (out.date_taken.empty() && !date_fallback.empty()) {
+        out.date_taken = date_fallback;
+    }
+    if (focal_mm > 0.0) {
+        char buf[32];
+        const bool is_int = std::fabs(focal_mm - std::round(focal_mm)) < 0.05;
+        if (is_int) std::snprintf(buf, sizeof(buf), "%.0f mm", std::round(focal_mm));
+        else std::snprintf(buf, sizeof(buf), "%.1f mm", focal_mm);
+        out.focal_length = buf;
+    }
+    if (focal_35 > 0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%u mm", focal_35);
+        out.focal_length_35mm = buf;
+    }
+}
+
+void extract_exif_from_bytes(const uint8_t* data, size_t len, ExifData& out, int& dpi_x, int& dpi_y) {
+    if (!data || len < 12) return;
+
+    // Direct TIFF (II*\0 or MM\0*)
+    if ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) ||
+        (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42)) {
+        parse_tiff_exif(data, len, out, dpi_x, dpi_y);
+        return;
+    }
+
+    // JPEG: scan APP0 (JFIF DPI) and APP1 (Exif\0\0) markers before SOS
+    if (data[0] == 0xFF && data[1] == 0xD8) {
+        int jfif_dx = 0, jfif_dy = 0;
+        bool parsed_exif = false;
+        size_t pos = 2;
+        while (pos + 4 <= len) {
+            while (pos < len && data[pos] == 0xFF) ++pos;
+            if (pos >= len) break;
+            const uint8_t marker = data[pos++];
+            if (marker == 0xDA || marker == 0xD9) break; // SOS / EOI
+            if (marker >= 0xD0 && marker <= 0xD7) continue;
+            if (pos + 2 > len) break;
+            const uint16_t seg_len = static_cast<uint16_t>((data[pos] << 8) | data[pos + 1]);
+            if (seg_len < 2 || pos + seg_len > len) break;
+            if (marker == 0xE0 && seg_len >= 16 && std::memcmp(data + pos + 2, "JFIF\0", 5) == 0) {
+                const uint8_t units = data[pos + 9];
+                const uint16_t xd = static_cast<uint16_t>((data[pos + 10] << 8) | data[pos + 11]);
+                const uint16_t yd = static_cast<uint16_t>((data[pos + 12] << 8) | data[pos + 13]);
+                if ((units == 1 || units == 2) && xd > 0 && yd > 0) {
+                    const double scale = (units == 2) ? 2.54 : 1.0;
+                    jfif_dx = std::max(1, static_cast<int>(std::llround(xd * scale)));
+                    jfif_dy = std::max(1, static_cast<int>(std::llround(yd * scale)));
+                }
+            } else if (!parsed_exif && marker == 0xE1 && seg_len > 8 && std::memcmp(data + pos + 2, "Exif\0\0", 6) == 0) {
+                parse_tiff_exif(data + pos + 8, seg_len - 8, out, dpi_x, dpi_y);
+                parsed_exif = true;
+            }
+            pos += seg_len;
+        }
+        if (dpi_x == 0 && jfif_dx > 0) { dpi_x = jfif_dx; dpi_y = jfif_dy; }
+        return;
+    }
+
+    // PNG: scan chunks for pHYs (DPI) and eXIf
+    static constexpr uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (std::memcmp(data, kPngSig, 8) == 0) {
+        int phys_dx = 0, phys_dy = 0;
+        bool parsed_exif = false;
+        size_t pos = 8;
+        while (pos + 12 <= len) {
+            const uint32_t clen = (static_cast<uint32_t>(data[pos]) << 24) |
+                                  (static_cast<uint32_t>(data[pos + 1]) << 16) |
+                                  (static_cast<uint32_t>(data[pos + 2]) << 8) |
+                                  static_cast<uint32_t>(data[pos + 3]);
+            const uint8_t* ctype = data + pos + 4;
+            if (pos + 12ULL + clen > len) break;
+            if (std::memcmp(ctype, "pHYs", 4) == 0 && clen == 9) {
+                const uint8_t* p = data + pos + 8;
+                const uint32_t px = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                                    (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+                const uint32_t py = (static_cast<uint32_t>(p[4]) << 24) | (static_cast<uint32_t>(p[5]) << 16) |
+                                    (static_cast<uint32_t>(p[6]) << 8) | static_cast<uint32_t>(p[7]);
+                if (p[8] == 1 && px > 0 && py > 0) {
+                    phys_dx = std::max(1, static_cast<int>(std::llround(px * 0.0254)));
+                    phys_dy = std::max(1, static_cast<int>(std::llround(py * 0.0254)));
+                }
+            } else if (!parsed_exif && std::memcmp(ctype, "eXIf", 4) == 0 && clen >= 8) {
+                const uint8_t* p = data + pos + 8;
+                size_t plen = clen;
+                if (plen > 6 && std::memcmp(p, "Exif\0\0", 6) == 0) { p += 6; plen -= 6; }
+                parse_tiff_exif(p, plen, out, dpi_x, dpi_y);
+                parsed_exif = true;
+            }
+            if (std::memcmp(ctype, "IEND", 4) == 0) break;
+            pos += 12ULL + clen;
+        }
+        if (dpi_x == 0 && phys_dx > 0) { dpi_x = phys_dx; dpi_y = phys_dy; }
+        return;
+    }
+
+    // WebP: RIFF....WEBP -> EXIF chunk
+    if (std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
+        size_t pos = 12;
+        while (pos + 8 <= len) {
+            const uint8_t* ctype = data + pos;
+            const uint32_t clen = static_cast<uint32_t>(data[pos + 4]) |
+                                  (static_cast<uint32_t>(data[pos + 5]) << 8) |
+                                  (static_cast<uint32_t>(data[pos + 6]) << 16) |
+                                  (static_cast<uint32_t>(data[pos + 7]) << 24);
+            if (pos + 8ULL + clen > len) break;
+            if (std::memcmp(ctype, "EXIF", 4) == 0 && clen >= 8) {
+                const uint8_t* p = data + pos + 8;
+                size_t plen = clen;
+                if (plen > 6 && std::memcmp(p, "Exif\0\0", 6) == 0) { p += 6; plen -= 6; }
+                parse_tiff_exif(p, plen, out, dpi_x, dpi_y);
+                return;
+            }
+            pos += 8ULL + clen + (clen & 1u);
+        }
+        return;
+    }
+
+    // ISO BMFF (AVIF / HEIC / HEIF): scan header/metadata for Exif\0\0 + TIFF header
+    if (len >= 16 && std::memcmp(data + 4, "ftyp", 4) == 0) {
+        const size_t scan_limit = std::min(len, static_cast<size_t>(512 * 1024));
+        for (size_t i = 12; i + 14 <= scan_limit; ++i) {
+            if (data[i] == 'E' && data[i + 1] == 'x' && data[i + 2] == 'i' && data[i + 3] == 'f' &&
+                data[i + 4] == 0 && data[i + 5] == 0) {
+                const uint8_t* t = data + i + 6;
+                if ((t[0] == 'I' && t[1] == 'I' && t[2] == 42 && t[3] == 0) ||
+                    (t[0] == 'M' && t[1] == 'M' && t[2] == 0 && t[3] == 42)) {
+                    parse_tiff_exif(t, len - (i + 6), out, dpi_x, dpi_y);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void extract_exif_from_file(const std::filesystem::path& path, ExifData& out, int& dpi_x, int& dpi_y) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return;
+    std::vector<uint8_t> buf(256 * 1024);
+    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const size_t got = static_cast<size_t>(f.gcount());
+    if (got >= 12) {
+        extract_exif_from_bytes(buf.data(), got, out, dpi_x, dpi_y);
+    }
+}
+
 } // namespace
 
 bool is_supported_image_extension(std::wstring_view ext) {
@@ -1007,10 +1401,14 @@ LoadResult load_image_file(const std::filesystem::path& path) {
         return load_dds(path, file_size);
     }
     if (ext == L".heic" || ext == L".heif") {
-        return load_wic(path, file_size, "HEIC");
+        res = load_wic(path, file_size, "HEIC");
+        if (res.image) extract_exif_from_file(path, res.image->exif, res.image->dpi_x, res.image->dpi_y);
+        return res;
     }
     if (ext == L".tif" || ext == L".tiff") {
-        return load_tiff(path, file_size);
+        res = load_tiff(path, file_size);
+        if (res.image) extract_exif_from_file(path, res.image->exif, res.image->dpi_x, res.image->dpi_y);
+        return res;
     }
 
     std::vector<uint8_t> bytes;
@@ -1019,13 +1417,17 @@ LoadResult load_image_file(const std::filesystem::path& path) {
     }
 
     if (ext == L".avif") {
-        return load_avif(path, bytes);
+        res = load_avif(path, bytes);
+        if (res.image) extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
+        return res;
     }
     if (ext == L".jxl") {
         return load_jxl(path, bytes);
     }
     if (ext == L".webp") {
-        return load_webp(path, bytes);
+        res = load_webp(path, bytes);
+        if (res.image) extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
+        return res;
     }
     if (ext == L".gif") {
         return load_gif(path, bytes);
@@ -1086,6 +1488,7 @@ LoadResult load_image_file(const std::filesystem::path& path) {
     img.format_name = format_label_from_ext(ext);
     img.u8_rgba.assign(pixels, pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
     stbi_image_free(pixels);
+    extract_exif_from_bytes(bytes.data(), bytes.size(), img.exif, img.dpi_x, img.dpi_y);
 
     res.image = std::move(img);
     return res;

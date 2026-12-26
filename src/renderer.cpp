@@ -525,7 +525,7 @@ void Renderer::upload_hud(const uint32_t* argb_premul, int width, int height) {
 void Renderer::render(const RenderParams& params) {
     if (!ctx_ || !rtv_) return;
 
-    const float clear_color[4] = {0.07f, 0.07f, 0.08f, 1.0f};
+    const float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     ctx_->ClearRenderTargetView(rtv_.Get(), clear_color);
     ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
 
