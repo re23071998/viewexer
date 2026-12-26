@@ -112,7 +112,12 @@ bool is_foreground_fileshelf() {
 
 } // namespace
 
-bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& initial_file) {
+bool App::init(HINSTANCE instance,
+               const std::optional<std::filesystem::path>& initial_file,
+               const std::optional<std::filesystem::path>& custom_ocio) {
+    if (custom_ocio && !custom_ocio->empty()) {
+        color_mgr_.set_custom_config(*custom_ocio);
+    }
     WindowCallbacks wcb{};
     wcb.on_resize = [this](int w, int h) { on_resize(w, h); };
     wcb.on_mouse_move = [this](int x, int y, int mods) { on_mouse_move(x, y, mods); };
