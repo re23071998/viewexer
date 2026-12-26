@@ -3,6 +3,7 @@
 #include "image.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,7 +34,15 @@ public:
     ColorManager();
     ~ColorManager();
 
-    // Loads $OCIO if set, otherwise OCIO's built-in CG config (ocio://cg-config-latest).
+    // Optional per-run override (e.g. from --ocio <path>) taking precedence over saved/env/fallback configs.
+    void set_custom_config(const std::filesystem::path& path);
+
+    // Persists or clears the user's default custom OCIO config in HKCU\Software\viewexer\OcioConfig.
+    static bool save_custom_config_setting(const std::filesystem::path& path, std::wstring& out_message);
+    static bool clear_custom_config_setting(std::wstring& out_message);
+    static std::filesystem::path load_custom_config_setting();
+
+    // Discovery order: CLI --ocio -> saved custom -> $OCIO / local default -> Maya -> Blender -> built-in.
     bool init();
     bool is_ready() const { return ready_; }
 
@@ -66,6 +75,7 @@ private:
     std::unique_ptr<Impl> impl_;
 
     bool ready_ = false;
+    std::filesystem::path custom_config_path_;
     std::string config_name_;
     std::vector<std::string> color_spaces_;
     std::vector<std::string> displays_;

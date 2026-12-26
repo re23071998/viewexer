@@ -3,7 +3,6 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
-#include "png_wuffs.h"
 #ifdef VIEWEXER_HAS_IMAGE_PNG
 #include <viewexer_png.h>
 #endif
@@ -924,35 +923,6 @@ LoadResult load_png_rs(const std::filesystem::path& path, uint64_t file_size, in
     return res;
 }
 #endif
-
-LoadResult load_png_wuffs(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
-    LoadResult res;
-    ImageData img;
-    int w = 0, h = 0, bit_depth = 8, channels = 4;
-    bool has_alpha = true;
-    auto alloc_cb = [](void* user, size_t n) -> uint8_t* {
-        auto* vec = static_cast<std::vector<uint8_t>*>(user);
-        vec->resize(n);
-        return vec->data();
-    };
-    if (!decode_png_wuffs(bytes.data(), bytes.size(), alloc_cb, &img.u8_rgba,
-                          &w, &h, &bit_depth, &channels, &has_alpha)) {
-        res.error = "Wuffs PNG decode failed";
-        return res;
-    }
-
-    img.path = path;
-    img.width = w;
-    img.height = h;
-    img.source_channels = channels;
-    img.bit_depth = bit_depth;
-    img.has_alpha = has_alpha;
-    img.file_size = bytes.size();
-    img.format_name = "PNG";
-
-    res.image = std::move(img);
-    return res;
-}
 
 LoadResult load_wic_scaled_file(const std::filesystem::path& path, uint64_t file_size,
                                 int max_dim, const char* fmt_label) {
@@ -1929,15 +1899,12 @@ LoadResult load_image_file(const std::filesystem::path& path, int max_dim) {
         // Fallback to stb_image for CMYK / exotic JPEGs.
     }
     if (ext == L".png") {
-        res = load_png_wuffs(path, bytes);
-        if (!res.image) {
-            res = load_wic_memory(path, bytes, "PNG");
-        }
+        res = load_wic_memory(path, bytes, "PNG");
         if (res.image) {
             extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
             return res;
         }
-        // Fallback to stb_image if both fail.
+        // Fallback to stb_image if WIC fails.
     }
 
     if (ext == L".hdr" || stbi_is_hdr_from_memory(bytes.data(), static_cast<int>(bytes.size()))) {

@@ -2,6 +2,14 @@
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +20,43 @@ namespace OCIO = OCIO_NAMESPACE;
 namespace viewexer {
 
 namespace {
+
+constexpr const wchar_t* kRegKeyPath = L"Software\\viewexer";
+constexpr const wchar_t* kRegOcioValue = L"OcioConfig";
+
+std::filesystem::path get_exe_dir() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return std::filesystem::path(buf).parent_path();
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+std::filesystem::path find_local_default_ocio_config() {
+    std::error_code ec;
+    const auto exe_dir = get_exe_dir();
+    if (!exe_dir.empty()) {
+        const auto beside_exe = exe_dir / L"config.ocio";
+        if (std::filesystem::is_regular_file(beside_exe, ec)) return beside_exe;
+        const auto sub_ocio = exe_dir / L"ocio" / L"config.ocio";
+        if (std::filesystem::is_regular_file(sub_ocio, ec)) return sub_ocio;
+    }
+
+    wchar_t* appdata = nullptr;
+    size_t len = 0;
+    if (_wdupenv_s(&appdata, &len, L"APPDATA") == 0 && appdata) {
+        std::filesystem::path p(appdata);
+        std::free(appdata);
+        const auto user_cfg = p / L"viewexer" / L"config.ocio";
+        if (std::filesystem::is_regular_file(user_cfg, ec)) return user_cfg;
+    }
+    return {};
+}
 
 std::filesystem::path find_maya_ocio_config() {
     std::error_code ec;
@@ -38,6 +83,52 @@ std::filesystem::path find_maya_ocio_config() {
     return {};
 }
 
+std::filesystem::path find_blender_ocio_config() {
+    std::error_code ec;
+    std::vector<std::filesystem::path> roots;
+    roots.emplace_back(L"C:\\Program Files\\Blender Foundation");
+
+    wchar_t* local_app = nullptr;
+    size_t len = 0;
+    if (_wdupenv_s(&local_app, &len, L"LOCALAPPDATA") == 0 && local_app) {
+        roots.push_back(std::filesystem::path(local_app) / L"Programs" / L"Blender Foundation");
+        std::free(local_app);
+    }
+
+    std::vector<std::filesystem::path> blender_dirs;
+    for (const auto& root : roots) {
+        if (!std::filesystem::exists(root, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::wstring name = entry.path().filename().wstring();
+            if (name.rfind(L"Blender", 0) == 0) {
+                blender_dirs.push_back(entry.path());
+            }
+        }
+    }
+    // Prefer newest Blender version (e.g. Blender 4.4 > Blender 4.3 > Blender 4.2).
+    std::sort(blender_dirs.begin(), blender_dirs.end(), std::greater<>());
+
+    // Also check Steam Blender install as a lower-priority candidate.
+    const std::filesystem::path steam_blender(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Blender");
+    if (std::filesystem::exists(steam_blender, ec)) {
+        blender_dirs.push_back(steam_blender);
+    }
+
+    for (const auto& dir : blender_dirs) {
+        std::vector<std::filesystem::path> ver_dirs;
+        for (const auto& sub : std::filesystem::directory_iterator(dir, ec)) {
+            if (sub.is_directory(ec)) ver_dirs.push_back(sub.path());
+        }
+        std::sort(ver_dirs.begin(), ver_dirs.end(), std::greater<>());
+        for (const auto& vdir : ver_dirs) {
+            const auto cfg = vdir / L"datafiles" / L"colormanagement" / L"config.ocio";
+            if (std::filesystem::is_regular_file(cfg, ec)) return cfg;
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 struct ColorManager::Impl {
@@ -47,42 +138,140 @@ struct ColorManager::Impl {
 ColorManager::ColorManager() : impl_(std::make_unique<Impl>()) {}
 ColorManager::~ColorManager() = default;
 
+void ColorManager::set_custom_config(const std::filesystem::path& path) {
+    custom_config_path_ = path;
+}
+
+bool ColorManager::save_custom_config_setting(const std::filesystem::path& path, std::wstring& out_message) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec)) {
+        out_message = L"OCIO config file not found:\n" + path.wstring();
+        return false;
+    }
+    const auto abs_path = std::filesystem::weakly_canonical(path, ec);
+    const std::wstring val = (ec ? path : abs_path).wstring();
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        out_message = L"Failed to open HKCU\\Software\\viewexer registry key.";
+        return false;
+    }
+    const DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+    const LSTATUS st = RegSetValueExW(key, kRegOcioValue, 0, REG_SZ,
+                                      reinterpret_cast<const BYTE*>(val.c_str()), bytes);
+    RegCloseKey(key);
+    if (st != ERROR_SUCCESS) {
+        out_message = L"Failed to save custom OCIO config path.";
+        return false;
+    }
+    out_message = L"Saved custom OCIO config:\n" + val;
+    return true;
+}
+
+bool ColorManager::clear_custom_config_setting(std::wstring& out_message) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKeyPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, kRegOcioValue);
+        RegCloseKey(key);
+    }
+    out_message = L"Cleared custom OCIO config. View-exer will use default OCIO auto-discovery ($OCIO -> Maya -> Blender -> Built-in).";
+    return true;
+}
+
+std::filesystem::path ColorManager::load_custom_config_setting() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKeyPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, kRegOcioValue, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        type != REG_SZ || bytes < sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return {};
+    }
+    std::wstring val(bytes / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(key, kRegOcioValue, nullptr, &type,
+                         reinterpret_cast<LPBYTE>(val.data()), &bytes) != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return {};
+    }
+    RegCloseKey(key);
+    while (!val.empty() && val.back() == L'\0') val.pop_back();
+    return val.empty() ? std::filesystem::path{} : std::filesystem::path(val);
+}
+
 bool ColorManager::init() {
     ready_ = false;
     color_spaces_.clear();
     displays_.clear();
 
-    try {
-        char* env_ocio = nullptr;
-        size_t env_len = 0;
-        if (_dupenv_s(&env_ocio, &env_len, "OCIO") == 0 && env_ocio) {
-            std::string ocio_path(env_ocio);
-            std::free(env_ocio);
-            if (!ocio_path.empty()) {
-                impl_->config = OCIO::Config::CreateFromEnv();
-                config_name_ = impl_->config->getName();
-                if (config_name_.empty()) config_name_ = ocio_path;
+    auto try_load_file = [&](const std::filesystem::path& cfg_path, const std::string& fallback_name) -> bool {
+        if (cfg_path.empty()) return false;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(cfg_path, ec)) return false;
+        try {
+            impl_->config = OCIO::Config::CreateFromFile(path_to_utf8(cfg_path).c_str());
+            config_name_ = impl_->config->getName();
+            if (config_name_.empty()) {
+                config_name_ = fallback_name.empty() ? path_to_utf8(cfg_path.parent_path().filename()) : fallback_name;
             }
+            return true;
+        } catch (...) {
+            impl_->config.reset();
+            return false;
         }
-    } catch (...) {
-        impl_->config.reset();
+    };
+
+    // 1. CLI --ocio override
+    if (!custom_config_path_.empty()) {
+        try_load_file(custom_config_path_, {});
     }
 
+    // 2. Saved custom OCIO config (HKCU\Software\viewexer\OcioConfig via --set-ocio)
     if (!impl_->config) {
-        const auto maya_cfg = find_maya_ocio_config();
-        if (!maya_cfg.empty()) {
-            try {
-                impl_->config = OCIO::Config::CreateFromFile(path_to_utf8(maya_cfg).c_str());
-                config_name_ = impl_->config->getName();
-                if (config_name_.empty()) {
-                    config_name_ = path_to_utf8(maya_cfg.parent_path().filename());
-                }
-            } catch (...) {
-                impl_->config.reset();
-            }
+        const auto saved_cfg = load_custom_config_setting();
+        if (!saved_cfg.empty()) {
+            try_load_file(saved_cfg, {});
         }
     }
 
+    // 3. Standard recommended OCIO location: $OCIO environment variable
+    if (!impl_->config) {
+        try {
+            char* env_ocio = nullptr;
+            size_t env_len = 0;
+            if (_dupenv_s(&env_ocio, &env_len, "OCIO") == 0 && env_ocio) {
+                std::string ocio_path(env_ocio);
+                std::free(env_ocio);
+                if (!ocio_path.empty()) {
+                    impl_->config = OCIO::Config::CreateFromEnv();
+                    config_name_ = impl_->config->getName();
+                    if (config_name_.empty()) config_name_ = ocio_path;
+                }
+            }
+        } catch (...) {
+            impl_->config.reset();
+        }
+    }
+
+    // 4. Local default config (<exe_dir>/config.ocio, <exe_dir>/ocio/config.ocio, %APPDATA%/viewexer/config.ocio)
+    if (!impl_->config) {
+        try_load_file(find_local_default_ocio_config(), {});
+    }
+
+    // 5. Fallback to installed Maya OCIO config
+    if (!impl_->config) {
+        try_load_file(find_maya_ocio_config(), "Maya OCIO");
+    }
+
+    // 6. Fallback to installed Blender OCIO config
+    if (!impl_->config) {
+        try_load_file(find_blender_ocio_config(), "Blender OCIO");
+    }
+
+    // 7. Built-in OpenColorIO fallback
     if (!impl_->config) {
         try {
             impl_->config = OCIO::Config::CreateFromFile("ocio://cg-config-latest");

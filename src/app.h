@@ -22,7 +22,9 @@ namespace viewexer {
 
 class App {
 public:
-    bool init(HINSTANCE instance, const std::optional<std::filesystem::path>& initial_file);
+    bool init(HINSTANCE instance,
+              const std::optional<std::filesystem::path>& initial_file,
+              const std::optional<std::filesystem::path>& custom_ocio = std::nullopt);
     int run();
 
 private:
