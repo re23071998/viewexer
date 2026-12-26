@@ -116,6 +116,7 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
         open_path(p, true, is_foreground_fileshelf());
     };
     wcb.on_paint = [this]() { render_frame(); };
+    wcb.on_async_ready = [this]() { on_async_ready(); };
     wcb.is_point_on_hud = [this](int x, int y) {
         return hud_.is_pointer_over_hud(x, y, window_.width(), window_.height());
     };
@@ -134,10 +135,16 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     hcb.on_close = [this]() { window_.close(); };
     hcb.on_open_file = [this]() { open_file_dialog(); };
     hcb.on_prev_image = [this]() {
-        if (folder_.step_prev()) load_current_folder_image(false);
+        if (folder_.step_prev()) {
+            nav_dir_ = -1;
+            load_current_folder_image(false);
+        }
     };
     hcb.on_next_image = [this]() {
-        if (folder_.step_next()) load_current_folder_image(false);
+        if (folder_.step_next()) {
+            nav_dir_ = 1;
+            load_current_folder_image(false);
+        }
     };
     hcb.on_toggle_follow_window = [this]() { toggle_follow_image_size(); };
     hcb.on_fit_window = [this]() { fit_window_to_image(); };
@@ -280,32 +287,73 @@ void App::load_current_folder_image(bool autofit) {
     const auto& path = folder_.current_path();
     if (path.empty()) return;
 
-    auto res = preloader_.get_or_load(path);
-    if (!res.image) {
-        show_toast("Load failed: " + res.error);
-        window_.request_redraw();
+    const uint64_t gen = ++load_generation_;
+    pending_autofit_ = autofit;
+    hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
+
+    // Fast path: already decoded in preloader cache -> instant 0 ms swap!
+    if (auto cached = preloader_.try_get(path)) {
+        apply_loaded_image(std::move(cached), autofit, false);
+        schedule_adjacent_prefetch();
         return;
     }
 
-    image_ = std::move(res.image);
+    // Cache miss: show Windows' existing cached Shell thumbnail immediately if available
+    // (SIIGBF_INCACHEONLY -> 0 disk writes, <2 ms) while full-res decodes off the UI thread.
+    if (auto thumb = load_cached_shell_thumbnail(path, 512)) {
+        auto preview = std::make_shared<ImageData>(std::move(*thumb));
+        apply_loaded_image(std::move(preview), false, true);
+    } else {
+        window_.set_title(path.filename().wstring() + L" - viewexer");
+    }
+
+    // Queue high-priority async decode (deduplicates if a worker is already decoding it).
+    auto immediate = preloader_.request_load(path, gen, [this](uint64_t g, CachedImage res) {
+        {
+            std::lock_guard<std::mutex> lock(async_mtx_);
+            if (g >= ready_generation_) {
+                ready_generation_ = g;
+                ready_result_ = std::move(res);
+                has_ready_result_ = true;
+            }
+        }
+        window_.post_async_ready();
+    });
+
+    if (immediate) {
+        apply_loaded_image(std::move(immediate), autofit, false);
+    }
+
+    schedule_adjacent_prefetch();
+}
+
+void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit, bool is_preview) {
+    if (!img) return;
+    image_ = std::move(img);
+    is_showing_preview_ = is_preview;
     active_layer_ = 0;
     anim_frame_ = 0;
     anim_paused_ = false;
-    if (image_->is_animated()) {
+    if (!is_preview && image_->is_animated()) {
         anim_next_tick_ = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::max(16, image_->frames[0].delay_ms));
     }
     renderer_.upload_image(*image_, active_layer_);
-    apply_auto_color_routing();
+    if (!is_preview) {
+        apply_auto_color_routing();
+    } else {
+        ocio_enabled_ = false;
+        renderer_.clear_ocio_shader();
+    }
 
     (void)autofit;
-    if (follow_image_size_ && image_->width > 0 && image_->height > 0) {
+    if (!is_preview && follow_image_size_ && image_->width > 0 && image_->height > 0) {
         const float aspect = static_cast<float>(image_->width) / static_cast<float>(image_->height);
         window_.set_locked_aspect(aspect);
         const int target_h = std::max(200, window_.height());
         const int target_w = std::max(1, static_cast<int>(std::round(static_cast<float>(target_h) * aspect)));
         window_.fit_to_aspect_size(target_w, target_h, aspect);
-    } else {
+    } else if (!is_preview) {
         window_.set_locked_aspect(0.0f);
     }
     fit_to_window();
@@ -313,8 +361,29 @@ void App::load_current_folder_image(bool autofit) {
     hud_.set_nav_availability(folder_.has_prev(), folder_.has_next());
     window_.set_title(image_->path.filename().wstring() + L" - viewexer");
     window_.request_redraw();
+}
 
-    schedule_adjacent_prefetch();
+void App::on_async_ready() {
+    uint64_t gen = 0;
+    CachedImage res;
+    {
+        std::lock_guard<std::mutex> lock(async_mtx_);
+        if (!has_ready_result_) return;
+        gen = ready_generation_;
+        res = std::move(ready_result_);
+        has_ready_result_ = false;
+    }
+
+    // Ignore stale completions if the user already stepped to another image.
+    if (gen != load_generation_) return;
+
+    if (!res.image) {
+        show_toast("Load failed: " + res.error);
+        window_.request_redraw();
+        return;
+    }
+
+    apply_loaded_image(std::move(res.image), pending_autofit_, false);
 }
 
 void App::schedule_adjacent_prefetch() {
@@ -325,15 +394,14 @@ void App::schedule_adjacent_prefetch() {
     const auto& cur = folder_.current_path();
     if (!cur.empty()) keep.push_back(cur);
 
-    auto next = folder_.peek_next();
-    auto prev = folder_.peek_prev();
-    if (!next.empty()) {
-        targets.push_back(next);
-        keep.push_back(next);
-    }
-    if (!prev.empty() && prev != next) {
-        targets.push_back(prev);
-        keep.push_back(prev);
+    const int d = (nav_dir_ < 0) ? -1 : 1;
+    const int offsets[3] = {d, d * 2, -d};
+    for (int off : offsets) {
+        auto p = folder_.peek_offset(off);
+        if (!p.empty() && std::find(keep.begin(), keep.end(), p) == keep.end()) {
+            targets.push_back(p);
+            keep.push_back(p);
+        }
     }
     preloader_.prefetch(targets, keep);
 }
@@ -1090,6 +1158,12 @@ void App::on_lbutton_up(int x, int y, int mods) {
 }
 
 void App::on_lbutton_dblclk(int x, int y) {
+    // Treat rapid repeated clicks on HUD buttons (e.g. Next/Prev) as normal clicks
+    // rather than swallowing the second click as a canvas double-click.
+    if (hud_.on_mouse_down(x, y, window_.width(), window_.height(), 0)) {
+        window_.request_redraw();
+        return;
+    }
     if (hud_.is_pointer_over_hud(x, y, window_.width(), window_.height())) {
         return;
     }
@@ -1130,10 +1204,16 @@ void App::on_key_down(UINT vk, int mods) {
 
     switch (vk) {
     case VK_RIGHT:
-        if (folder_.step_next()) load_current_folder_image(false);
+        if (folder_.step_next()) {
+            nav_dir_ = 1;
+            load_current_folder_image(false);
+        }
         break;
     case VK_LEFT:
-        if (folder_.step_prev()) load_current_folder_image(false);
+        if (folder_.step_prev()) {
+            nav_dir_ = -1;
+            load_current_folder_image(false);
+        }
         break;
     case VK_SPACE:
         if (image_ && image_->is_animated()) {

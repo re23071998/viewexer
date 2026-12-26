@@ -778,6 +778,13 @@ std::filesystem::path FolderNavigator::peek_prev() const {
     return files_[index_ - 1];
 }
 
+std::filesystem::path FolderNavigator::peek_offset(int delta) const {
+    if (files_.empty()) return {};
+    const int64_t target = static_cast<int64_t>(index_) + static_cast<int64_t>(delta);
+    if (target < 0 || static_cast<size_t>(target) >= files_.size()) return {};
+    return files_[static_cast<size_t>(target)];
+}
+
 bool FolderNavigator::step_next() {
     if (!has_next()) return false;
     ++index_;

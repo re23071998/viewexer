@@ -349,6 +349,10 @@ void Window::request_redraw() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void Window::post_async_ready() {
+    if (hwnd_) PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+}
+
 LRESULT CALLBACK Window::wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Window* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -530,6 +534,10 @@ LRESULT Window::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         if (cb_.on_paint) cb_.on_paint();
         return 0;
     }
+
+    case WM_APP + 1:
+        if (cb_.on_async_ready) cb_.on_async_ready();
+        return 0;
 
     case WM_CLOSE:
         update_normal_rect();

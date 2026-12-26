@@ -18,4 +18,8 @@ struct LoadResult {
 
 LoadResult load_image_file(const std::filesystem::path& path);
 
+// Reads an existing Windows Shell cached thumbnail (SIIGBF_INCACHEONLY — zero disk writes).
+// Returns std::nullopt immediately if no cached thumbnail exists.
+std::optional<ImageData> load_cached_shell_thumbnail(const std::filesystem::path& path, int max_dim = 512);
+
 } // namespace viewexer

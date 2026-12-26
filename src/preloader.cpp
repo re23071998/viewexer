@@ -6,8 +6,14 @@
 namespace viewexer {
 
 ImagePreloader::ImagePreloader(size_t max_cache_bytes)
-    : max_bytes_(max_cache_bytes),
-      worker_(&ImagePreloader::worker_loop, this) {}
+    : max_bytes_(max_cache_bytes) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned n_workers = std::clamp(hw >= 4 ? 3u : 2u, 2u, 3u);
+    workers_.reserve(n_workers);
+    for (unsigned i = 0; i < n_workers; ++i) {
+        workers_.emplace_back(&ImagePreloader::worker_loop, this);
+    }
+}
 
 ImagePreloader::~ImagePreloader() {
     {
@@ -15,7 +21,9 @@ ImagePreloader::~ImagePreloader() {
         stop_ = true;
     }
     cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
 }
 
 std::wstring ImagePreloader::normalize_key(const std::filesystem::path& p) {
@@ -26,15 +34,20 @@ std::wstring ImagePreloader::normalize_key(const std::filesystem::path& p) {
     return s;
 }
 
-CachedImage ImagePreloader::get_or_load(const std::filesystem::path& path) {
+std::shared_ptr<const ImageData> ImagePreloader::try_get(const std::filesystem::path& path) {
     const std::wstring key = normalize_key(path);
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        auto it = cache_.find(key);
-        if (it != cache_.end()) {
-            it->second.last_used = ++clock_;
-            return {it->second.image, {}};
-        }
+    std::lock_guard<std::mutex> lock(mtx_);
+    auto it = cache_.find(key);
+    if (it != cache_.end()) {
+        it->second.last_used = ++clock_;
+        return it->second.image;
+    }
+    return nullptr;
+}
+
+CachedImage ImagePreloader::get_or_load(const std::filesystem::path& path) {
+    if (auto hit = try_get(path)) {
+        return {std::move(hit), {}};
     }
 
     LoadResult res = load_image_file(path);
@@ -44,6 +57,7 @@ CachedImage ImagePreloader::get_or_load(const std::filesystem::path& path) {
 
     auto sp = std::make_shared<ImageData>(std::move(*res.image));
     const size_t bytes = sp->memory_bytes();
+    const std::wstring key = normalize_key(path);
 
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -60,6 +74,44 @@ CachedImage ImagePreloader::get_or_load(const std::filesystem::path& path) {
     return {sp, {}};
 }
 
+std::shared_ptr<const ImageData> ImagePreloader::request_load(const std::filesystem::path& path,
+                                                              uint64_t generation,
+                                                              LoadCallback on_complete) {
+    const std::wstring key = normalize_key(path);
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    auto it = cache_.find(key);
+    if (it != cache_.end()) {
+        it->second.last_used = ++clock_;
+        return it->second.image;
+    }
+
+    if (on_complete) {
+        waiters_[key].push_back({generation, std::move(on_complete)});
+    }
+
+    // If a worker is already decoding this exact file, don't queue a duplicate decode!
+    if (in_flight_.find(key) != in_flight_.end()) {
+        return nullptr;
+    }
+
+    // Promote existing queued item to front, or push a new high-priority item at front.
+    for (auto qit = queue_.begin(); qit != queue_.end(); ++qit) {
+        if (qit->key == key) {
+            QueueItem item = std::move(*qit);
+            item.high_priority = true;
+            queue_.erase(qit);
+            queue_.push_front(std::move(item));
+            cv_.notify_one();
+            return nullptr;
+        }
+    }
+
+    queue_.push_front(QueueItem{path, key, true});
+    cv_.notify_one();
+    return nullptr;
+}
+
 void ImagePreloader::prefetch(const std::vector<std::filesystem::path>& targets,
                               const std::vector<std::filesystem::path>& keep_paths) {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -69,22 +121,38 @@ void ImagePreloader::prefetch(const std::vector<std::filesystem::path>& targets,
         keep_keys_.push_back(normalize_key(kp));
     }
 
-    queue_.clear();
+    // Drop stale low-priority prefetches while preserving any active high-priority loads.
+    queue_.erase(
+        std::remove_if(queue_.begin(), queue_.end(), [](const QueueItem& q) { return !q.high_priority; }),
+        queue_.end());
+
     for (const auto& t : targets) {
         const std::wstring k = normalize_key(t);
-        if (cache_.find(k) == cache_.end()) {
-            queue_.push_back(t);
+        if (cache_.find(k) != cache_.end() || in_flight_.find(k) != in_flight_.end()) {
+            continue;
+        }
+        bool already_queued = false;
+        for (const auto& q : queue_) {
+            if (q.key == k) {
+                already_queued = true;
+                break;
+            }
+        }
+        if (!already_queued) {
+            queue_.push_back(QueueItem{t, k, false});
         }
     }
+
     evict_if_needed_locked(keep_keys_);
     if (!queue_.empty()) {
-        cv_.notify_one();
+        cv_.notify_all();
     }
 }
 
 void ImagePreloader::clear() {
     std::lock_guard<std::mutex> lock(mtx_);
     queue_.clear();
+    waiters_.clear();
     cache_.clear();
     keep_keys_.clear();
     current_bytes_ = 0;
@@ -96,8 +164,6 @@ size_t ImagePreloader::cached_bytes() const {
 }
 
 void ImagePreloader::evict_if_needed_locked(const std::vector<std::wstring>& keep_keys) {
-    // First, drop anything outside the active [prev, current, next] window so RAM
-    // doesn't accumulate while browsing a folder of high-res images.
     if (!keep_keys.empty()) {
         for (auto it = cache_.begin(); it != cache_.end(); ) {
             const bool kept = std::find(keep_keys.begin(), keep_keys.end(), it->first) != keep_keys.end();
@@ -125,34 +191,62 @@ void ImagePreloader::evict_if_needed_locked(const std::vector<std::wstring>& kee
 
 void ImagePreloader::worker_loop() {
     while (true) {
-        std::filesystem::path next_path;
+        QueueItem item;
         {
             std::unique_lock<std::mutex> lock(mtx_);
             cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (stop_) return;
-            next_path = std::move(queue_.front());
+
+            item = std::move(queue_.front());
             queue_.pop_front();
 
-            const std::wstring key = normalize_key(next_path);
-            if (cache_.find(key) != cache_.end()) {
+            if (cache_.find(item.key) != cache_.end() || in_flight_.find(item.key) != in_flight_.end()) {
                 continue;
+            }
+            in_flight_.insert(item.key);
+        }
+
+        LoadResult res = load_image_file(item.path);
+        std::shared_ptr<const ImageData> sp;
+        std::string err;
+        if (res.image) {
+            sp = std::make_shared<ImageData>(std::move(*res.image));
+        } else {
+            err = std::move(res.error);
+        }
+
+        std::vector<Waiter> ready_waiters;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            in_flight_.erase(item.key);
+
+            if (sp) {
+                const size_t bytes = sp->memory_bytes();
+                const bool is_kept = keep_keys_.empty() ||
+                    std::find(keep_keys_.begin(), keep_keys_.end(), item.key) != keep_keys_.end();
+                if (bytes <= max_bytes_ && (is_kept || waiters_.find(item.key) != waiters_.end())) {
+                    auto& entry = cache_[item.key];
+                    current_bytes_ -= entry.bytes;
+                    entry.image = sp;
+                    entry.bytes = bytes;
+                    entry.last_used = ++clock_;
+                    current_bytes_ += bytes;
+                    evict_if_needed_locked(keep_keys_);
+                }
+            }
+
+            auto wit = waiters_.find(item.key);
+            if (wit != waiters_.end()) {
+                ready_waiters = std::move(wit->second);
+                waiters_.erase(wit);
             }
         }
 
-        LoadResult res = load_image_file(next_path);
-        if (!res.image) continue;
-
-        auto sp = std::make_shared<ImageData>(std::move(*res.image));
-        const size_t bytes = sp->memory_bytes();
-        const std::wstring key = normalize_key(next_path);
-
-        std::lock_guard<std::mutex> lock(mtx_);
-        if (bytes > max_bytes_) continue; // Too huge to prefetch (e.g. >512 MiB EXR).
-        if (cache_.find(key) != cache_.end()) continue;
-
-        cache_[key] = CacheEntry{std::move(sp), bytes, ++clock_};
-        current_bytes_ += bytes;
-        evict_if_needed_locked(keep_keys_);
+        for (auto& w : ready_waiters) {
+            if (w.callback) {
+                w.callback(w.generation, CachedImage{sp, err});
+            }
+        }
     }
 }
 

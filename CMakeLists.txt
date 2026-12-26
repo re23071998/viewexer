@@ -37,6 +37,7 @@ add_subdirectory(third_party/bui EXCLUDE_FROM_ALL)
 
 # --- vcpkg dependencies ---
 find_package(TIFF REQUIRED)
+find_package(JPEG REQUIRED)
 find_package(WebP CONFIG REQUIRED)
 find_package(OpenEXR CONFIG REQUIRED)
 find_package(OpenColorIO CONFIG REQUIRED)
@@ -103,6 +104,7 @@ if(MSVC)
         /DELAYLOAD:OpenEXR-3_5.dll
         /DELAYLOAD:Iex-3_5.dll
         /DELAYLOAD:tiff.dll
+        /DELAYLOAD:jpeg62.dll
         /DELAYLOAD:libwebp.dll
         /DELAYLOAD:avif.dll
         /DELAYLOAD:jxl.dll
@@ -114,6 +116,7 @@ endif()
 target_link_libraries(viewexer PRIVATE
     bui::kit
     TIFF::TIFF
+    JPEG::JPEG
     WebP::webp
     WebP::webpdemux
     OpenEXR::OpenEXR
@@ -157,6 +160,7 @@ if(MSVC)
 endif()
 target_link_libraries(viewexer_engine_test PRIVATE
     TIFF::TIFF
+    JPEG::JPEG
     WebP::webp
     WebP::webpdemux
     OpenEXR::OpenEXR

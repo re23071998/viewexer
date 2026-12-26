@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace viewexer {
@@ -21,17 +23,29 @@ struct CachedImage {
     std::string error;
 };
 
-// Background image preloader with strict RAM budget (evicts furthest entries first).
+// Multi-threaded async image preloader with in-flight deduplication and strict RAM budget.
 class ImagePreloader {
 public:
+    using LoadCallback = std::function<void(uint64_t generation, CachedImage result)>;
+
     explicit ImagePreloader(size_t max_cache_bytes = 256ULL * 1024ULL * 1024ULL);
     ~ImagePreloader();
 
-    // Returns immediately from cache if ready, else loads synchronously and caches.
+    // Non-blocking cache lookup. Returns nullptr if not yet decoded.
+    std::shared_ptr<const ImageData> try_get(const std::filesystem::path& path);
+
+    // Synchronous fallback (returns from cache if ready, else loads on calling thread).
     CachedImage get_or_load(const std::filesystem::path& path);
 
-    // Schedules background decoding for adjacent paths (e.g. idx+1, idx-1).
-    // Paths in `keep_paths` are protected from eviction when within budget.
+    // High-priority non-blocking load. If already cached, returns it immediately without
+    // invoking `on_complete`. Otherwise schedules (or attaches to an in-flight decode) and
+    // invokes `on_complete(generation, result)` from a worker thread when finished.
+    std::shared_ptr<const ImageData> request_load(const std::filesystem::path& path,
+                                                  uint64_t generation,
+                                                  LoadCallback on_complete);
+
+    // Schedules background decoding for adjacent paths (e.g. idx+1, idx+2, idx-1).
+    // Immediately evicts cached entries outside `keep_paths`.
     void prefetch(const std::vector<std::filesystem::path>& targets,
                   const std::vector<std::filesystem::path>& keep_paths);
 
@@ -45,6 +59,17 @@ private:
         uint64_t last_used = 0;
     };
 
+    struct Waiter {
+        uint64_t generation = 0;
+        LoadCallback callback;
+    };
+
+    struct QueueItem {
+        std::filesystem::path path;
+        std::wstring key;
+        bool high_priority = false;
+    };
+
     static std::wstring normalize_key(const std::filesystem::path& p);
     void worker_loop();
     void evict_if_needed_locked(const std::vector<std::wstring>& keep_keys);
@@ -53,12 +78,14 @@ private:
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     std::unordered_map<std::wstring, CacheEntry> cache_;
-    std::deque<std::filesystem::path> queue_;
+    std::unordered_set<std::wstring> in_flight_;
+    std::unordered_map<std::wstring, std::vector<Waiter>> waiters_;
+    std::deque<QueueItem> queue_;
     std::vector<std::wstring> keep_keys_;
     size_t current_bytes_ = 0;
     uint64_t clock_ = 0;
     bool stop_ = false;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace viewexer

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@ private:
     bool open_path(const std::filesystem::path& path, bool autofit, bool prefer_fileshelf = false);
     void open_file_dialog();
     void load_current_folder_image(bool autofit);
+    void apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit, bool is_preview);
+    void on_async_ready();
     void schedule_adjacent_prefetch();
 
     void set_active_layer(size_t index);
@@ -72,6 +75,15 @@ private:
     ImagePreloader preloader_;
     FolderNavigator folder_;
     std::shared_ptr<const ImageData> image_;
+
+    uint64_t load_generation_ = 0;
+    int nav_dir_ = 1;
+    bool pending_autofit_ = false;
+    bool is_showing_preview_ = false;
+    std::mutex async_mtx_;
+    uint64_t ready_generation_ = 0;
+    CachedImage ready_result_{};
+    bool has_ready_result_ = false;
 
     size_t active_layer_ = 0;
 

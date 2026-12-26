@@ -19,6 +19,7 @@ struct WindowCallbacks {
     std::function<void(UINT vk, int mods)> on_key_down;
     std::function<void(const std::filesystem::path& path)> on_file_drop;
     std::function<void()> on_paint;
+    std::function<void()> on_async_ready;
     std::function<bool(int x, int y)> is_point_on_hud;
 };
 
@@ -46,6 +47,7 @@ public:
     bool load_bool_setting(const wchar_t* name, bool default_val) const;
     void save_bool_setting(const wchar_t* name, bool val) const;
     void request_redraw();
+    void post_async_ready();
 
 private:
     static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

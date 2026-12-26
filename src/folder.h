@@ -19,6 +19,7 @@ public:
 
     std::filesystem::path peek_next() const;
     std::filesystem::path peek_prev() const;
+    std::filesystem::path peek_offset(int delta) const;
 
     bool step_next();
     bool step_prev();

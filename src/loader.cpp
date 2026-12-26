@@ -4,6 +4,7 @@
 #include <stb_image.h>
 
 #include <tiffio.h>
+#include <jpeglib.h>
 #include <webp/decode.h>
 #include <webp/demux.h>
 #include <avif/avif.h>
@@ -13,8 +14,11 @@
 #include <jxl/thread_parallel_runner_cxx.h>
 #include <nanosvg.h>
 #include <nanosvgrast.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+
+#include <csetjmp>
 
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfChromaticitiesAttribute.h>
@@ -768,6 +772,169 @@ LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const
     return res;
 }
 
+struct JpegErrMgr {
+    jpeg_error_mgr pub;
+    jmp_buf env;
+};
+
+void jpeg_error_exit_fn(j_common_ptr cinfo) {
+    auto* err = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+    longjmp(err->env, 1);
+}
+
+LoadResult load_jpeg_turbo(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    jpeg_decompress_struct cinfo{};
+    JpegErrMgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_error_exit_fn;
+
+    if (setjmp(jerr.env)) {
+        jpeg_destroy_decompress(&cinfo);
+        res.error = "libjpeg-turbo decode failed";
+        return res;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, bytes.data(), static_cast<unsigned long>(bytes.size()));
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        res.error = "Invalid JPEG header";
+        return res;
+    }
+
+    // Let stb_image handle rare CMYK/YCCK JPEGs cleanly; libjpeg-turbo handles all standard RGB/Gray.
+    if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) {
+        jpeg_destroy_decompress(&cinfo);
+        res.error = "CMYK JPEG fallback";
+        return res;
+    }
+
+    cinfo.out_color_space = JCS_EXT_RGBA;
+    jpeg_start_decompress(&cinfo);
+
+    const int w = static_cast<int>(cinfo.output_width);
+    const int h = static_cast<int>(cinfo.output_height);
+    if (w <= 0 || h <= 0) {
+        jpeg_destroy_decompress(&cinfo);
+        res.error = "Invalid JPEG dimensions";
+        return res;
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = cinfo.num_components;
+    img.bit_depth = 8;
+    img.has_alpha = false;
+    img.file_size = bytes.size();
+    img.format_name = "JPEG";
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+
+    const size_t stride = static_cast<size_t>(w) * 4;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = img.u8_rgba.data() + static_cast<size_t>(cinfo.output_scanline) * stride;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<uint8_t>& bytes, const char* fmt_label) {
+    LoadResult res;
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool did_co_init = SUCCEEDED(co_hr);
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC factory unavailable";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr) || FAILED(stream->InitializeFromMemory(
+                          const_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())))) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC stream init failed";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC decode failed";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(decoder->GetFrame(0, &frame)) ||
+        FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC frame convert failed";
+        return res;
+    }
+
+    UINT w = 0, h = 0;
+    converter->GetSize(&w, &h);
+    if (w == 0 || h == 0) {
+        if (did_co_init) CoUninitialize();
+        res.error = "Invalid WIC dimensions";
+        return res;
+    }
+
+    // Detect PNG native bit depth (16-bit vs 8-bit) and alpha from source WIC pixel format.
+    WICPixelFormatGUID src_pf{};
+    int bit_depth = 8;
+    int src_ch = 4;
+    bool has_alpha = true;
+    if (SUCCEEDED(frame->GetPixelFormat(&src_pf))) {
+        if (src_pf == GUID_WICPixelFormat48bppRGB || src_pf == GUID_WICPixelFormat64bppRGBA ||
+            src_pf == GUID_WICPixelFormat64bppBGRA || src_pf == GUID_WICPixelFormat16bppGray) {
+            bit_depth = 16;
+        }
+        if (src_pf == GUID_WICPixelFormat24bppRGB || src_pf == GUID_WICPixelFormat24bppBGR ||
+            src_pf == GUID_WICPixelFormat48bppRGB) {
+            src_ch = 3;
+            has_alpha = false;
+        } else if (src_pf == GUID_WICPixelFormat8bppGray || src_pf == GUID_WICPixelFormat16bppGray) {
+            src_ch = 1;
+            has_alpha = false;
+        }
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = static_cast<int>(w);
+    img.height = static_cast<int>(h);
+    img.source_channels = src_ch;
+    img.bit_depth = bit_depth;
+    img.has_alpha = has_alpha;
+    img.file_size = bytes.size();
+    img.format_name = fmt_label;
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    hr = converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.u8_rgba.size()), img.u8_rgba.data());
+    if (did_co_init) CoUninitialize();
+    if (FAILED(hr)) {
+        res.error = "WIC CopyPixels failed";
+        return res;
+    }
+    res.image = std::move(img);
+    return res;
+}
+
 LoadResult load_svg(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     LoadResult res;
     std::string xml(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -1435,6 +1602,22 @@ LoadResult load_image_file(const std::filesystem::path& path) {
     if (ext == L".svg") {
         return load_svg(path, bytes);
     }
+    if (ext == L".jpg" || ext == L".jpeg" || ext == L".jfif") {
+        res = load_jpeg_turbo(path, bytes);
+        if (res.image) {
+            extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
+            return res;
+        }
+        // Fallback to stb_image for CMYK / exotic JPEGs.
+    }
+    if (ext == L".png") {
+        res = load_wic_memory(path, bytes, "PNG");
+        if (res.image) {
+            extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
+            return res;
+        }
+        // Fallback to stb_image if WIC fails.
+    }
 
     if (ext == L".hdr" || stbi_is_hdr_from_memory(bytes.data(), static_cast<int>(bytes.size()))) {
         int w = 0, h = 0, ch = 0;
@@ -1492,6 +1675,63 @@ LoadResult load_image_file(const std::filesystem::path& path) {
 
     res.image = std::move(img);
     return res;
+}
+
+std::optional<ImageData> load_cached_shell_thumbnail(const std::filesystem::path& path, int max_dim) {
+    Microsoft::WRL::ComPtr<IShellItemImageFactory> factory;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory))) || !factory) {
+        return std::nullopt;
+    }
+
+    SIZE sz{max_dim, max_dim};
+    HBITMAP hbmp = nullptr;
+    // SIIGBF_INCACHEONLY guarantees ZERO disk writes and instant (<2 ms) lookup.
+    const HRESULT hr = factory->GetImage(sz, SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY, &hbmp);
+    if (FAILED(hr) || !hbmp) {
+        return std::nullopt;
+    }
+
+    BITMAP bm{};
+    if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        DeleteObject(hbmp);
+        return std::nullopt;
+    }
+
+    const int w = bm.bmWidth;
+    const int h = bm.bmHeight;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    ImageData img;
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = 4;
+    img.bit_depth = 8;
+    img.has_alpha = false;
+    img.format_name = "Preview";
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+
+    HDC hdc = GetDC(nullptr);
+    const int got = GetDIBits(hdc, hbmp, 0, static_cast<UINT>(h), img.u8_rgba.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    DeleteObject(hbmp);
+
+    if (got == 0) {
+        return std::nullopt;
+    }
+
+    // Convert BGRA -> RGBA and force opaque alpha for crisp preview.
+    for (size_t i = 0; i < img.u8_rgba.size(); i += 4) {
+        std::swap(img.u8_rgba[i], img.u8_rgba[i + 2]);
+        img.u8_rgba[i + 3] = 255;
+    }
+    return img;
 }
 
 } // namespace viewexer
