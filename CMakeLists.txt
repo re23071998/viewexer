@@ -89,6 +89,7 @@ compile_hlsl_header(src/shaders/hud_ps.hlsl   ps_5_0 g_hud_ps_bc   hud_ps_bc.h)
 # --- viewexer executable ---
 add_executable(viewexer WIN32
     src/main.cpp
+    src/file_assoc.cpp
     src/app.cpp
     src/window.cpp
     src/renderer.cpp
