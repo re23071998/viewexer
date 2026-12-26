@@ -39,6 +39,7 @@ public:
 
     void resize(int width, int height);
     bool upload_image(const ImageData& img, size_t layer_index = 0);
+    bool update_anim_frame(const ImageData& img, size_t frame_index);
     void clear_image();
 
     // Compiles (or retrieves from cache) the OCIO HLSL pixel shader & LUT textures.

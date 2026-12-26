@@ -5,6 +5,16 @@
 
 #include <tiffio.h>
 #include <webp/decode.h>
+#include <webp/demux.h>
+#include <avif/avif.h>
+#include <DirectXTex.h>
+#include <jxl/decode.h>
+#include <jxl/decode_cxx.h>
+#include <jxl/thread_parallel_runner_cxx.h>
+#include <nanosvg.h>
+#include <nanosvgrast.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfChromaticitiesAttribute.h>
@@ -164,7 +174,7 @@ LoadResult load_exr(const std::filesystem::path& path, uint64_t file_size) {
 
     LoadResult res;
     try {
-        const std::string utf8_name = path.filename().string();
+        const std::string utf8_name = path_to_utf8(path.filename());
         FileIStream stream(path, utf8_name.c_str());
         Imf::MultiPartInputFile file(stream);
 
@@ -359,6 +369,65 @@ LoadResult load_webp(const std::filesystem::path& path, const std::vector<uint8_
         return res;
     }
 
+    if (features.has_animation) {
+        WebPData wdata{bytes.data(), bytes.size()};
+        WebPAnimDecoderOptions opts;
+        WebPAnimDecoderOptionsInit(&opts);
+        opts.color_mode = MODE_RGBA;
+
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&wdata, &opts);
+        if (!dec) {
+            res.error = "WebPAnimDecoderNew failed";
+            return res;
+        }
+
+        WebPAnimInfo info{};
+        if (!WebPAnimDecoderGetInfo(dec, &info) || info.canvas_width == 0 || info.canvas_height == 0) {
+            WebPAnimDecoderDelete(dec);
+            res.error = "WebPAnimDecoderGetInfo failed";
+            return res;
+        }
+
+        ImageData img;
+        img.path = path;
+        img.width = static_cast<int>(info.canvas_width);
+        img.height = static_cast<int>(info.canvas_height);
+        img.source_channels = features.has_alpha ? 4 : 3;
+        img.bit_depth = 8;
+        img.has_alpha = features.has_alpha != 0;
+        img.file_size = bytes.size();
+        img.format_name = (info.frame_count > 1) ? "WebP (Anim)" : "WebP";
+
+        const size_t frame_bytes = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4;
+        int prev_ts = 0;
+        while (WebPAnimDecoderHasMoreFrames(dec)) {
+            uint8_t* buf = nullptr;
+            int ts = 0;
+            if (!WebPAnimDecoderGetNext(dec, &buf, &ts)) break;
+            int delay = ts - prev_ts;
+            prev_ts = ts;
+            if (delay < 16) delay = 100;
+
+            AnimFrame f;
+            f.u8_rgba.assign(buf, buf + frame_bytes);
+            f.delay_ms = delay;
+            img.frames.push_back(std::move(f));
+        }
+        WebPAnimDecoderDelete(dec);
+
+        if (img.frames.size() == 1) {
+            img.u8_rgba = std::move(img.frames[0].u8_rgba);
+            img.frames.clear();
+            img.format_name = "WebP";
+        }
+        if (!img.valid()) {
+            res.error = "Animated WebP produced no frames";
+            return res;
+        }
+        res.image = std::move(img);
+        return res;
+    }
+
     int w = 0, h = 0;
     uint8_t* decoded = WebPDecodeRGBA(bytes.data(), bytes.size(), &w, &h);
     if (!decoded || w <= 0 || h <= 0) {
@@ -379,6 +448,369 @@ LoadResult load_webp(const std::filesystem::path& path, const std::vector<uint8_
     img.format_name = "WebP";
     img.u8_rgba.assign(decoded, decoded + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
     WebPFree(decoded);
+
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_gif(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    int* delays = nullptr;
+    int w = 0, h = 0, frames = 0, comp = 0;
+    uint8_t* pixels = stbi_load_gif_from_memory(
+        bytes.data(), static_cast<int>(bytes.size()), &delays, &w, &h, &frames, &comp, 4);
+    if (!pixels || w <= 0 || h <= 0 || frames <= 0) {
+        if (delays) stbi_image_free(delays);
+        res.error = stbi_failure_reason() ? stbi_failure_reason() : "GIF decode failed";
+        return res;
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = comp;
+    img.bit_depth = 8;
+    img.has_alpha = true;
+    img.file_size = bytes.size();
+    img.format_name = (frames > 1) ? "GIF (Anim)" : "GIF";
+
+    const size_t frame_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    if (frames == 1) {
+        img.u8_rgba.assign(pixels, pixels + frame_bytes);
+    } else {
+        img.frames.reserve(static_cast<size_t>(frames));
+        for (int i = 0; i < frames; ++i) {
+            AnimFrame f;
+            const uint8_t* src = pixels + static_cast<size_t>(i) * frame_bytes;
+            f.u8_rgba.assign(src, src + frame_bytes);
+            int d = delays ? delays[i] : 100;
+            if (d < 16) d = 100;
+            f.delay_ms = d;
+            img.frames.push_back(std::move(f));
+        }
+    }
+
+    stbi_image_free(pixels);
+    if (delays) stbi_image_free(delays);
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_avif(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    avifDecoder* dec = avifDecoderCreate();
+    if (!dec) {
+        res.error = "avifDecoderCreate failed";
+        return res;
+    }
+    dec->maxThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+
+    avifResult r = avifDecoderSetIOMemory(dec, bytes.data(), bytes.size());
+    if (r == AVIF_RESULT_OK) r = avifDecoderParse(dec);
+    if (r == AVIF_RESULT_OK) r = avifDecoderNextImage(dec);
+    if (r != AVIF_RESULT_OK || !dec->image) {
+        res.error = std::string("AVIF decode failed: ") + avifResultToString(r);
+        avifDecoderDestroy(dec);
+        return res;
+    }
+
+    avifRGBImage rgb{};
+    avifRGBImageSetDefaults(&rgb, dec->image);
+    rgb.format = AVIF_RGB_FORMAT_RGBA;
+    rgb.depth = 8;
+    rgb.rowBytes = static_cast<uint32_t>(dec->image->width) * 4u;
+
+    ImageData img;
+    img.path = path;
+    img.width = static_cast<int>(dec->image->width);
+    img.height = static_cast<int>(dec->image->height);
+    img.source_channels = dec->alphaPresent ? 4 : 3;
+    img.bit_depth = static_cast<int>(dec->image->depth);
+    img.is_float = false;
+    img.is_hdr = false;
+    img.has_alpha = dec->alphaPresent != 0;
+    img.file_size = bytes.size();
+    img.format_name = "AVIF";
+    img.u8_rgba.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4);
+    rgb.pixels = img.u8_rgba.data();
+
+    r = avifImageYUVToRGB(dec->image, &rgb);
+    avifDecoderDestroy(dec);
+    if (r != AVIF_RESULT_OK) {
+        res.error = std::string("AVIF YUV->RGB failed: ") + avifResultToString(r);
+        return res;
+    }
+
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_dds(const std::filesystem::path& path, uint64_t file_size) {
+    LoadResult res;
+    DirectX::TexMetadata meta{};
+    DirectX::ScratchImage scratch;
+    HRESULT hr = DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, &meta, scratch);
+    if (FAILED(hr)) {
+        res.error = "Failed to load DDS";
+        return res;
+    }
+
+    const bool src_is_hdr =
+        meta.format == DXGI_FORMAT_BC6H_UF16 || meta.format == DXGI_FORMAT_BC6H_SF16 ||
+        meta.format == DXGI_FORMAT_BC6H_TYPELESS ||
+        meta.format == DXGI_FORMAT_R16G16B16A16_FLOAT || meta.format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+        meta.format == DXGI_FORMAT_R32G32B32_FLOAT || meta.format == DXGI_FORMAT_R16_FLOAT ||
+        meta.format == DXGI_FORMAT_R32_FLOAT || meta.format == DXGI_FORMAT_R11G11B10_FLOAT;
+
+    const DXGI_FORMAT target_fmt = src_is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    DirectX::ScratchImage processed;
+    const DirectX::Image* slice = scratch.GetImage(0, 0, 0);
+    if (!slice) {
+        res.error = "Empty DDS";
+        return res;
+    }
+
+    if (DirectX::IsCompressed(meta.format)) {
+        hr = DirectX::Decompress(*slice, target_fmt, processed);
+        if (FAILED(hr)) {
+            res.error = "DDS decompression failed";
+            return res;
+        }
+        slice = processed.GetImage(0, 0, 0);
+    } else if (meta.format != target_fmt) {
+        hr = DirectX::Convert(*slice, target_fmt, DirectX::TEX_FILTER_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, processed);
+        if (FAILED(hr)) {
+            res.error = "DDS format conversion failed";
+            return res;
+        }
+        slice = processed.GetImage(0, 0, 0);
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = static_cast<int>(slice->width);
+    img.height = static_cast<int>(slice->height);
+    img.source_channels = 4;
+    img.bit_depth = src_is_hdr ? 16 : 8;
+    img.is_float = src_is_hdr;
+    img.is_hdr = src_is_hdr;
+    img.has_alpha = DirectX::HasAlpha(meta.format);
+    img.file_size = file_size;
+    img.format_name = src_is_hdr ? "DDS 16F" : "DDS";
+
+    if (src_is_hdr) {
+        ImageLayer layer;
+        layer.name = "RGBA";
+        layer.is_half = true;
+        layer.pixel_channels = 4;
+        layer.has_alpha = img.has_alpha;
+        layer.half_rgba.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4);
+        const size_t row_bytes = static_cast<size_t>(img.width) * 8;
+        for (int y = 0; y < img.height; ++y) {
+            std::memcpy(layer.half_rgba.data() + static_cast<size_t>(y) * img.width * 4,
+                        slice->pixels + static_cast<size_t>(y) * slice->rowPitch, row_bytes);
+        }
+        img.layers.push_back(std::move(layer));
+    } else {
+        img.u8_rgba.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4);
+        const size_t row_bytes = static_cast<size_t>(img.width) * 4;
+        for (int y = 0; y < img.height; ++y) {
+            std::memcpy(img.u8_rgba.data() + static_cast<size_t>(y) * img.width * 4,
+                        slice->pixels + static_cast<size_t>(y) * slice->rowPitch, row_bytes);
+        }
+    }
+
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_jxl(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    auto runner = JxlThreadParallelRunnerMake(nullptr, JxlThreadParallelRunnerDefaultNumWorkerThreads());
+    auto dec = JxlDecoderMake(nullptr);
+    if (!dec || !runner) {
+        res.error = "JxlDecoderMake failed";
+        return res;
+    }
+    if (JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS ||
+        JxlDecoderSetParallelRunner(dec.get(), JxlThreadParallelRunner, runner.get()) != JXL_DEC_SUCCESS) {
+        res.error = "JXL decoder setup failed";
+        return res;
+    }
+
+    JxlDecoderSetInput(dec.get(), bytes.data(), bytes.size());
+    JxlDecoderCloseInput(dec.get());
+
+    JxlBasicInfo info{};
+    ImageData img;
+    bool got_info = false;
+    bool got_image = false;
+
+    while (true) {
+        JxlDecoderStatus st = JxlDecoderProcessInput(dec.get());
+        if (st == JXL_DEC_BASIC_INFO) {
+            if (JxlDecoderGetBasicInfo(dec.get(), &info) != JXL_DEC_SUCCESS) {
+                res.error = "JXL GetBasicInfo failed";
+                return res;
+            }
+            got_info = true;
+            img.path = path;
+            img.width = static_cast<int>(info.xsize);
+            img.height = static_cast<int>(info.ysize);
+            img.source_channels = static_cast<int>(info.num_color_channels + (info.alpha_bits > 0 ? 1 : 0));
+            img.bit_depth = static_cast<int>(info.bits_per_sample);
+            img.has_alpha = info.alpha_bits > 0;
+            img.is_float = info.bits_per_sample > 8;
+            img.is_hdr = info.exponent_bits_per_sample > 0;
+            img.file_size = bytes.size();
+            img.format_name = img.is_float ? "JXL 32F" : "JXL";
+        } else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER && got_info) {
+            JxlPixelFormat fmt{4, img.is_float ? JXL_TYPE_FLOAT : JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+            if (img.is_float) {
+                ImageLayer layer;
+                layer.name = "RGBA";
+                layer.has_alpha = img.has_alpha;
+                layer.float_rgba.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4);
+                img.layers.push_back(std::move(layer));
+                if (JxlDecoderSetImageOutBuffer(dec.get(), &fmt, img.layers[0].float_rgba.data(),
+                                                img.layers[0].float_rgba.size() * sizeof(float)) != JXL_DEC_SUCCESS) {
+                    res.error = "JXL SetImageOutBuffer failed";
+                    return res;
+                }
+            } else {
+                img.u8_rgba.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4);
+                if (JxlDecoderSetImageOutBuffer(dec.get(), &fmt, img.u8_rgba.data(),
+                                                img.u8_rgba.size()) != JXL_DEC_SUCCESS) {
+                    res.error = "JXL SetImageOutBuffer failed";
+                    return res;
+                }
+            }
+        } else if (st == JXL_DEC_FULL_IMAGE) {
+            got_image = true;
+            break;
+        } else if (st == JXL_DEC_SUCCESS) {
+            break;
+        } else {
+            res.error = "JXL decode error";
+            return res;
+        }
+    }
+
+    if (!got_image || !img.valid()) {
+        res.error = "JXL produced no image";
+        return res;
+    }
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const char* fmt_label) {
+    LoadResult res;
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool did_co_init = SUCCEEDED(co_hr);
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC factory unavailable";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr)) {
+        if (did_co_init) CoUninitialize();
+        res.error = "HEIC/WIC codec not installed or unreadable";
+        return res;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(decoder->GetFrame(0, &frame)) ||
+        FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        if (did_co_init) CoUninitialize();
+        res.error = "WIC frame convert failed";
+        return res;
+    }
+
+    UINT w = 0, h = 0;
+    converter->GetSize(&w, &h);
+    if (w == 0 || h == 0) {
+        if (did_co_init) CoUninitialize();
+        res.error = "Invalid WIC dimensions";
+        return res;
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = static_cast<int>(w);
+    img.height = static_cast<int>(h);
+    img.source_channels = 4;
+    img.bit_depth = 8;
+    img.has_alpha = true;
+    img.file_size = file_size;
+    img.format_name = fmt_label;
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    hr = converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.u8_rgba.size()), img.u8_rgba.data());
+    if (did_co_init) CoUninitialize();
+    if (FAILED(hr)) {
+        res.error = "WIC CopyPixels failed";
+        return res;
+    }
+    res.image = std::move(img);
+    return res;
+}
+
+LoadResult load_svg(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    std::string xml(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    NSVGimage* svg = nsvgParse(xml.data(), "px", 96.0f);
+    if (!svg || svg->width <= 0.0f || svg->height <= 0.0f) {
+        if (svg) nsvgDelete(svg);
+        res.error = "Invalid or empty SVG";
+        return res;
+    }
+
+    // Rasterize small icons crisply (min longest edge 1024px) while capping huge viewBoxes at 4096px.
+    const float max_dim = std::max(svg->width, svg->height);
+    float scale = 1.0f;
+    if (max_dim < 1024.0f) {
+        scale = 1024.0f / max_dim;
+    } else if (max_dim > 4096.0f) {
+        scale = 4096.0f / max_dim;
+    }
+
+    const int w = std::max(1, static_cast<int>(std::round(svg->width * scale)));
+    const int h = std::max(1, static_cast<int>(std::round(svg->height * scale)));
+
+    NSVGrasterizer* rast = nsvgCreateRasterizer();
+    if (!rast) {
+        nsvgDelete(svg);
+        res.error = "nsvgCreateRasterizer failed";
+        return res;
+    }
+
+    ImageData img;
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = 4;
+    img.bit_depth = 8;
+    img.has_alpha = true;
+    img.file_size = bytes.size();
+    img.format_name = "SVG";
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+
+    nsvgRasterize(rast, svg, 0.0f, 0.0f, scale, img.u8_rgba.data(), w, h, w * 4);
+    nsvgDeleteRasterizer(rast);
+    nsvgDelete(svg);
 
     res.image = std::move(img);
     return res;
@@ -537,7 +969,9 @@ std::string format_label_from_ext(const std::wstring& ext) {
 
 bool is_supported_image_extension(std::wstring_view ext) {
     const std::wstring lower = to_lower_w(ext);
-    return lower == L".exr" || lower == L".png" || lower == L".jpg" || lower == L".jpeg" ||
+    return lower == L".exr" || lower == L".tx" || lower == L".dds" || lower == L".avif" ||
+           lower == L".jxl" || lower == L".heic" || lower == L".heif" || lower == L".svg" ||
+           lower == L".png" || lower == L".jpg" || lower == L".jpeg" ||
            lower == L".jfif" || lower == L".webp" || lower == L".tga" ||
            lower == L".tif" || lower == L".tiff" || lower == L".bmp" ||
            lower == L".gif" || lower == L".hdr" || lower == L".psd" ||
@@ -558,6 +992,23 @@ LoadResult load_image_file(const std::filesystem::path& path) {
     if (ext == L".exr") {
         return load_exr(path, file_size);
     }
+    if (ext == L".tx") {
+        // Arnold/OIIO .tx files are tiled MIP-mapped OpenEXR or TIFF containers.
+        uint8_t magic[4]{};
+        std::ifstream mf(path, std::ios::binary);
+        if (mf.read(reinterpret_cast<char*>(magic), 4)) {
+            if (magic[0] == 0x76 && magic[1] == 0x2F && magic[2] == 0x31 && magic[3] == 0x01) {
+                return load_exr(path, file_size);
+            }
+        }
+        return load_tiff(path, file_size);
+    }
+    if (ext == L".dds") {
+        return load_dds(path, file_size);
+    }
+    if (ext == L".heic" || ext == L".heif") {
+        return load_wic(path, file_size, "HEIC");
+    }
     if (ext == L".tif" || ext == L".tiff") {
         return load_tiff(path, file_size);
     }
@@ -567,8 +1018,20 @@ LoadResult load_image_file(const std::filesystem::path& path) {
         return res;
     }
 
+    if (ext == L".avif") {
+        return load_avif(path, bytes);
+    }
+    if (ext == L".jxl") {
+        return load_jxl(path, bytes);
+    }
     if (ext == L".webp") {
         return load_webp(path, bytes);
+    }
+    if (ext == L".gif") {
+        return load_gif(path, bytes);
+    }
+    if (ext == L".svg") {
+        return load_svg(path, bytes);
     }
 
     if (ext == L".hdr" || stbi_is_hdr_from_memory(bytes.data(), static_cast<int>(bytes.size()))) {

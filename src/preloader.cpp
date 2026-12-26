@@ -96,17 +96,25 @@ size_t ImagePreloader::cached_bytes() const {
 }
 
 void ImagePreloader::evict_if_needed_locked(const std::vector<std::wstring>& keep_keys) {
+    // First, drop anything outside the active [prev, current, next] window so RAM
+    // doesn't accumulate while browsing a folder of high-res images.
+    if (!keep_keys.empty()) {
+        for (auto it = cache_.begin(); it != cache_.end(); ) {
+            const bool kept = std::find(keep_keys.begin(), keep_keys.end(), it->first) != keep_keys.end();
+            if (!kept) {
+                current_bytes_ -= it->second.bytes;
+                it = cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     while (current_bytes_ > max_bytes_ && cache_.size() > 1) {
         auto victim = cache_.end();
-        bool victim_is_kept = true;
-
         for (auto it = cache_.begin(); it != cache_.end(); ++it) {
-            const bool kept = std::find(keep_keys.begin(), keep_keys.end(), it->first) != keep_keys.end();
-            if (victim == cache_.end() ||
-                (!kept && victim_is_kept) ||
-                (kept == victim_is_kept && it->second.last_used < victim->second.last_used)) {
+            if (victim == cache_.end() || it->second.last_used < victim->second.last_used) {
                 victim = it;
-                victim_is_kept = kept;
             }
         }
         if (victim == cache_.end()) break;

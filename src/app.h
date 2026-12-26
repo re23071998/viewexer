@@ -30,6 +30,7 @@ private:
 
     void set_active_layer(size_t index);
     void cycle_layer(int delta);
+    void step_anim_frame(int delta);
     bool ensure_color_manager();
     void apply_auto_color_routing();
     void rebuild_ocio_shader();
@@ -65,6 +66,10 @@ private:
     std::shared_ptr<const ImageData> image_;
 
     size_t active_layer_ = 0;
+
+    size_t anim_frame_ = 0;
+    bool anim_paused_ = false;
+    std::chrono::steady_clock::time_point anim_next_tick_{};
 
     bool ocio_attempted_init_ = false;
     bool ocio_enabled_ = false;

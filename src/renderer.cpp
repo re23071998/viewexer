@@ -1,5 +1,9 @@
 #include "renderer.h"
 
+#include "hud_ps_bc.h"
+#include "image_ps_bc.h"
+#include "quad_vs_bc.h"
+
 #include <Imath/half.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
@@ -25,32 +29,6 @@ struct alignas(16) ImageCB {
     int32_t is_float;      // 1 if linear float texture
     int32_t flags;         // bit 0: is_data_layer, bit 1: is_single_channel
 };
-
-constexpr const char* kQuadVS = R"hlsl(
-cbuffer Params : register(b0) {
-    float4 rect_ndc;
-    float2 win_size;
-    float exposure;
-    int channel_mode;
-    int alpha_bg;
-    int premult;
-    int is_float;
-    int flags;
-};
-
-struct VSOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-VSOut main(uint id : SV_VertexID) {
-    float2 corner = float2((id & 1) ? 1.0f : -1.0f, (id & 2) ? -1.0f : 1.0f);
-    VSOut o;
-    o.pos = float4(rect_ndc.xy + corner * rect_ndc.zw, 0.0f, 1.0f);
-    o.uv  = float2((id & 1) ? 1.0f : 0.0f, (id & 2) ? 1.0f : 0.0f);
-    return o;
-}
-)hlsl";
 
 constexpr const char* kImagePSPrefix = R"hlsl(
 Texture2D<float4> src_tex : register(t0);
@@ -135,15 +113,6 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 out_rgb = (premult != 0) ? (rgb + bg * (1.0f - a)) : lerp(bg, rgb, a);
     out_rgb = saturate(out_rgb + dither_noise(pos.xy));
     return float4(out_rgb, 1.0f);
-}
-)hlsl";
-
-constexpr const char* kHudPS = R"hlsl(
-Texture2D<float4> hud_tex : register(t0);
-SamplerState hud_sampler  : register(s0);
-
-float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return hud_tex.Sample(hud_sampler, uv);
 }
 )hlsl";
 
@@ -239,15 +208,9 @@ bool Renderer::create_render_target() {
 }
 
 bool Renderer::create_pipelines() {
-    const std::string base_img_ps = std::string(kImagePSPrefix) + kImagePSBody;
-    auto vs_blob = compile_shader(kQuadVS, std::strlen(kQuadVS), "vs_5_0");
-    auto img_ps_blob = compile_shader(base_img_ps.c_str(), base_img_ps.size(), "ps_5_0");
-    auto hud_ps_blob = compile_shader(kHudPS, std::strlen(kHudPS), "ps_5_0");
-    if (!vs_blob || !img_ps_blob || !hud_ps_blob) return false;
-
-    if (FAILED(device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &quad_vs_))) return false;
-    if (FAILED(device_->CreatePixelShader(img_ps_blob->GetBufferPointer(), img_ps_blob->GetBufferSize(), nullptr, &image_ps_))) return false;
-    if (FAILED(device_->CreatePixelShader(hud_ps_blob->GetBufferPointer(), hud_ps_blob->GetBufferSize(), nullptr, &hud_ps_))) return false;
+    if (FAILED(device_->CreateVertexShader(g_quad_vs_bc, sizeof(g_quad_vs_bc), nullptr, &quad_vs_))) return false;
+    if (FAILED(device_->CreatePixelShader(g_image_ps_bc, sizeof(g_image_ps_bc), nullptr, &image_ps_))) return false;
+    if (FAILED(device_->CreatePixelShader(g_hud_ps_bc, sizeof(g_hud_ps_bc), nullptr, &hud_ps_))) return false;
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ImageCB);
@@ -353,6 +316,9 @@ bool Renderer::upload_image(const ImageData& img, size_t layer_index) {
                 pixels = layer->float_rgba.data();
             }
         }
+    } else if (img.is_animated()) {
+        const size_t fi = layer_index < img.frames.size() ? layer_index : 0;
+        pixels = img.frames[fi].u8_rgba.data();
     } else {
         pixels = img.u8_rgba.data();
     }
@@ -397,6 +363,15 @@ bool Renderer::upload_image(const ImageData& img, size_t layer_index) {
         return false;
     }
 
+    ctx_->GenerateMips(image_srv_.Get());
+    return true;
+}
+
+bool Renderer::update_anim_frame(const ImageData& img, size_t frame_index) {
+    if (!ctx_ || !image_tex_ || !image_srv_ || !img.is_animated()) return false;
+    const size_t fi = frame_index < img.frames.size() ? frame_index : 0;
+    const UINT row_pitch = static_cast<UINT>(img.width) * 4u;
+    ctx_->UpdateSubresource(image_tex_.Get(), 0, nullptr, img.frames[fi].u8_rgba.data(), row_pitch, 0);
     ctx_->GenerateMips(image_srv_.Get());
     return true;
 }

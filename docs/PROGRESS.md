@@ -57,3 +57,14 @@
   - `XYZ_dispMultiChannel_mid50_lin_srgb.1001.exr` (16384×16384 EXR 32F/PIZ 3-ch, 1.84 GB): **2.69 s**, 4,096 MiB CPU RAM / 2,048 MiB GPU (`RGBA16F`), GUI smoke-tested cleanly.
   - `XYZ_utility_lin_srgb.1001.exr` (8192×8192 EXR 16F/PIZ, 176 MB): **306 ms**, 512 MiB RAM/VRAM, auto-routed to `Raw`.
 - Added lazy `ColorManager` initialization (`App::ensure_color_manager()`) and MSVC `/DELAYLOAD` for `OpenColorIO_2_6.dll`, `OpenEXR-3_5.dll`, `Iex-3_5.dll`, `tiff.dll`, and `libwebp.dll`; verified zero heavy codec/OCIO DLLs are loaded while idle or viewing standard PNG/JPG images.
+- Fixed Windows Unicode filename crash (em-dash `—`, fullwidth `｜`, etc.) by replacing `std::filesystem::path::string()` with a UTF-8 `path_to_utf8()` helper across `app`, `loader`, and `color_manager`.
+- Tightened `ImagePreloader` to immediately evict entries outside `[prev, current, next]` and capped cache at 256 MiB (Prada folder RAM dropped from ~500 MB → ~158 MB Working Set).
+- Added new format decoders (all delay-loaded where DLL-backed):
+  - **`.tx`** (Arnold/OIIO tiled EXR/TIFF container — verified on 8K `.exr.tx`)
+  - **`.avif`** (`libavif[dav1d]` — verified on 2400×3000 Prada AVIF in **27.3 ms**)
+  - **`.dds`** (`DirectXTex` BC1–BC7 + BC6H/float HDR)
+  - **`.jxl`** (`libjxl` 8-bit & 32F HDR)
+  - **`.heic` / `.heif`** (Windows WIC codec)
+  - **Animated `.webp` & `.gif`** (`WebPAnimDecoder` + `stbi_load_gif_from_memory`, in-place DX11 texture frame updates, `Space` play/pause, `.` / `,` frame stepping)
+  - **`.svg`** (vector rasterization via bundled `nanosvg`, crisp ≥1024px scaling for small icons, capped at 4096px)
+- Precompiled the 3 base HLSL shaders (`src/shaders/quad_vs.hlsl`, `image_ps.hlsl`, `hud_ps.hlsl`) at build time via Windows SDK `fxc` and added `/DELAYLOAD:d3dcompiler_47.dll` so `d3dcompiler_47.dll` only loads when OpenColorIO compiles a dynamic shader.

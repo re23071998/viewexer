@@ -24,7 +24,7 @@ struct CachedImage {
 // Background image preloader with strict RAM budget (evicts furthest entries first).
 class ImagePreloader {
 public:
-    explicit ImagePreloader(size_t max_cache_bytes = 512ULL * 1024ULL * 1024ULL);
+    explicit ImagePreloader(size_t max_cache_bytes = 256ULL * 1024ULL * 1024ULL);
     ~ImagePreloader();
 
     // Returns immediately from cache if ready, else loads synchronously and caches.

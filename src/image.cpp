@@ -1,6 +1,7 @@
 #include "image.h"
 
 #include <Imath/half.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -9,6 +10,9 @@ namespace viewexer {
 
 size_t ImageData::memory_bytes() const {
     size_t total = u8_rgba.size();
+    for (const auto& f : frames) {
+        total += f.u8_rgba.size();
+    }
     for (const auto& l : layers) {
         total += l.half_rgba.size() * sizeof(uint16_t);
         total += l.float_rgba.size() * sizeof(float);
@@ -56,11 +60,14 @@ bool ImageData::sample_pixel(int x, int y, size_t layer_index, float out_rgba[4]
             out_rgba[3] = layer->float_rgba[idx + 3];
         }
     } else {
-        if (idx + 3 >= u8_rgba.size()) return false;
-        out_rgba[0] = static_cast<float>(u8_rgba[idx + 0]) / 255.0f;
-        out_rgba[1] = static_cast<float>(u8_rgba[idx + 1]) / 255.0f;
-        out_rgba[2] = static_cast<float>(u8_rgba[idx + 2]) / 255.0f;
-        out_rgba[3] = static_cast<float>(u8_rgba[idx + 3]) / 255.0f;
+        const auto& src = is_animated()
+            ? frames[layer_index < frames.size() ? layer_index : 0].u8_rgba
+            : u8_rgba;
+        if (idx + 3 >= src.size()) return false;
+        out_rgba[0] = static_cast<float>(src[idx + 0]) / 255.0f;
+        out_rgba[1] = static_cast<float>(src[idx + 1]) / 255.0f;
+        out_rgba[2] = static_cast<float>(src[idx + 2]) / 255.0f;
+        out_rgba[3] = static_cast<float>(src[idx + 3]) / 255.0f;
     }
     return true;
 }
@@ -87,6 +94,18 @@ bool is_data_layer_name(const std::string& name) {
         if (lower.find(sub) != std::string::npos) return true;
     }
     return false;
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::wstring& w = path.native();
+    if (w.empty()) return {};
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
 }
 
 } // namespace viewexer

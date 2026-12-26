@@ -40,7 +40,30 @@ find_package(TIFF REQUIRED)
 find_package(WebP CONFIG REQUIRED)
 find_package(OpenEXR CONFIG REQUIRED)
 find_package(OpenColorIO CONFIG REQUIRED)
+find_package(directxtex CONFIG REQUIRED)
+find_package(libavif CONFIG REQUIRED)
+find_library(JXL_LIB NAMES jxl REQUIRED)
+find_library(JXL_THREADS_LIB NAMES jxl_threads REQUIRED)
 find_path(STB_INCLUDE_DIRS "stb_image.h" REQUIRED)
+
+# --- Precompile base HLSL shaders with fxc (avoids loading d3dcompiler_47.dll at startup) ---
+find_program(FXC_EXE fxc REQUIRED)
+set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
+
+function(compile_hlsl_header HLSL_FILE PROFILE VAR_NAME OUT_HEADER)
+    add_custom_command(
+        OUTPUT "${SHADER_OUT_DIR}/${OUT_HEADER}"
+        COMMAND "${FXC_EXE}" /nologo /O3 /T ${PROFILE} /E main /Vn ${VAR_NAME} /Fh "${SHADER_OUT_DIR}/${OUT_HEADER}" "${CMAKE_CURRENT_SOURCE_DIR}/${HLSL_FILE}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${HLSL_FILE}"
+        COMMENT "Compiling HLSL ${HLSL_FILE} -> ${OUT_HEADER}"
+        VERBATIM
+    )
+endfunction()
+
+compile_hlsl_header(src/shaders/quad_vs.hlsl  vs_5_0 g_quad_vs_bc  quad_vs_bc.h)
+compile_hlsl_header(src/shaders/image_ps.hlsl ps_5_0 g_image_ps_bc image_ps_bc.h)
+compile_hlsl_header(src/shaders/hud_ps.hlsl   ps_5_0 g_hud_ps_bc   hud_ps_bc.h)
 
 # --- viewexer executable ---
 add_executable(viewexer WIN32
@@ -54,10 +77,15 @@ add_executable(viewexer WIN32
     src/color_manager.cpp
     src/preloader.cpp
     src/hud.cpp
+    "${SHADER_OUT_DIR}/quad_vs_bc.h"
+    "${SHADER_OUT_DIR}/image_ps_bc.h"
+    "${SHADER_OUT_DIR}/hud_ps_bc.h"
 )
 
 target_include_directories(viewexer PRIVATE
     src
+    "${SHADER_OUT_DIR}"
+    third_party/bui/kit/extern/nanosvg
     ${STB_INCLUDE_DIRS}
 )
 
@@ -76,6 +104,10 @@ if(MSVC)
         /DELAYLOAD:Iex-3_5.dll
         /DELAYLOAD:tiff.dll
         /DELAYLOAD:libwebp.dll
+        /DELAYLOAD:avif.dll
+        /DELAYLOAD:jxl.dll
+        /DELAYLOAD:jxl_threads.dll
+        /DELAYLOAD:d3dcompiler_47.dll
     )
 endif()
 
@@ -83,8 +115,13 @@ target_link_libraries(viewexer PRIVATE
     bui::kit
     TIFF::TIFF
     WebP::webp
+    WebP::webpdemux
     OpenEXR::OpenEXR
     OpenColorIO::OpenColorIO
+    Microsoft::DirectXTex
+    avif
+    ${JXL_LIB}
+    ${JXL_THREADS_LIB}
     delayimp
     d3d11
     dxgi
@@ -94,6 +131,7 @@ target_link_libraries(viewexer PRIVATE
     shell32
     ole32
     comdlg32
+    windowscodecs
 )
 
 # --- Engine verification test (EXR multi-layer + OCIO HLSL + Preloader) ---
@@ -103,8 +141,14 @@ add_executable(viewexer_engine_test
     src/loader.cpp
     src/color_manager.cpp
     src/preloader.cpp
+    third_party/bui/kit/extern/nanosvg/blender_nanosvg.c
+    third_party/bui/kit/extern/nanosvg/blender_raster.c
 )
-target_include_directories(viewexer_engine_test PRIVATE src ${STB_INCLUDE_DIRS})
+target_include_directories(viewexer_engine_test PRIVATE
+    src
+    third_party/bui/kit/extern/nanosvg
+    ${STB_INCLUDE_DIRS}
+)
 target_compile_definitions(viewexer_engine_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 if(MSVC)
     target_compile_options(viewexer_engine_test PRIVATE /W4 /utf-8 /permissive-)
@@ -112,7 +156,14 @@ endif()
 target_link_libraries(viewexer_engine_test PRIVATE
     TIFF::TIFF
     WebP::webp
+    WebP::webpdemux
     OpenEXR::OpenEXR
     OpenColorIO::OpenColorIO
+    Microsoft::DirectXTex
+    avif
+    ${JXL_LIB}
+    ${JXL_THREADS_LIB}
     d3dcompiler
+    ole32
+    windowscodecs
 )

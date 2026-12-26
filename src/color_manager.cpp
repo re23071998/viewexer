@@ -72,10 +72,10 @@ bool ColorManager::init() {
         const auto maya_cfg = find_maya_ocio_config();
         if (!maya_cfg.empty()) {
             try {
-                impl_->config = OCIO::Config::CreateFromFile(maya_cfg.string().c_str());
+                impl_->config = OCIO::Config::CreateFromFile(path_to_utf8(maya_cfg).c_str());
                 config_name_ = impl_->config->getName();
                 if (config_name_.empty()) {
-                    config_name_ = maya_cfg.parent_path().filename().string();
+                    config_name_ = path_to_utf8(maya_cfg.parent_path().filename());
                 }
             } catch (...) {
                 impl_->config.reset();
@@ -170,7 +170,7 @@ std::string ColorManager::resolve_auto_input_space(const ImageData& img) const {
 
     // 1. Check explicit VFX filename tokens (e.g. *_lin_srgb*, *_acescg*, *_raw*).
     if (!img.path.empty()) {
-        std::string lower = img.path.filename().string();
+        std::string lower = path_to_utf8(img.path.filename());
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 

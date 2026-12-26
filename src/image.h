@@ -35,6 +35,11 @@ struct ImageLayer {
     bool valid() const { return is_half ? !half_rgba.empty() : !float_rgba.empty(); }
 };
 
+struct AnimFrame {
+    std::vector<uint8_t> u8_rgba;           // Interleaved RGBA8 (width * height * 4)
+    int delay_ms = 100;                     // Frame duration in milliseconds
+};
+
 struct ImageData {
     std::filesystem::path path;
     int width = 0;
@@ -52,12 +57,19 @@ struct ImageData {
     // Standard 8-bit stills use u8_rgba (4 bytes/px).
     std::vector<uint8_t> u8_rgba;
 
-    // Float / HDR / multi-layer EXR images populate `layers` (1+ layers of RGBA32F).
+    // Animated 8-bit images (GIF, animated WebP) populate `frames` (2+ frames).
+    std::vector<AnimFrame> frames;
+
+    // Float / HDR / multi-layer EXR images populate `layers` (1+ layers of RGBA16F/32F).
     std::vector<ImageLayer> layers;
+
+    bool is_animated() const { return frames.size() > 1; }
+    size_t frame_count() const { return is_animated() ? frames.size() : 1; }
 
     bool valid() const {
         if (width <= 0 || height <= 0) return false;
         if (is_float) return !layers.empty() && layers[0].valid();
+        if (is_animated()) return !frames[0].u8_rgba.empty();
         return !u8_rgba.empty();
     }
 
@@ -83,5 +95,8 @@ struct ImageData {
 
 // Heuristic check for non-color data layers (normal, depth, roughness, cryptomatte, etc.).
 bool is_data_layer_name(const std::string& name);
+
+// Safe UTF-8 conversion for Windows filesystem paths (never throws on em-dash/CJK/etc.).
+std::string path_to_utf8(const std::filesystem::path& path);
 
 } // namespace viewexer

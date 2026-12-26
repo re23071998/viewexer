@@ -92,9 +92,23 @@ int App::run() {
             DispatchMessageW(&msg);
         }
 
-        if (toast_active_) {
+        const bool anim_running = image_ && image_->is_animated() && !anim_paused_;
+        if (anim_running) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= anim_next_tick_) {
+                anim_frame_ = (anim_frame_ + 1) % image_->frames.size();
+                renderer_.update_anim_frame(*image_, anim_frame_);
+                const int delay_ms = std::max(16, image_->frames[anim_frame_].delay_ms);
+                anim_next_tick_ = now + std::chrono::milliseconds(delay_ms);
+                render_frame();
+            }
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                anim_next_tick_ - std::chrono::steady_clock::now()).count();
+            const DWORD wait_ms = static_cast<DWORD>(std::clamp<long long>(rem, 1, 16));
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
+        } else if (toast_active_) {
             render_frame();
-            Sleep(16);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
         } else {
             WaitMessage();
         }
@@ -117,8 +131,8 @@ void App::open_file_dialog() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = window_.hwnd();
     ofn.lpstrFilter =
-        L"Images & Textures\0*.exr;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd\0"
-        L"OpenEXR (*.exr)\0*.exr\0"
+        L"Images & Textures\0*.exr;*.tx;*.dds;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd\0"
+        L"OpenEXR / TX (*.exr;*.tx)\0*.exr;*.tx\0"
         L"All Files\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = _countof(buf);
@@ -141,6 +155,12 @@ void App::load_current_folder_image(bool autofit) {
 
     image_ = std::move(res.image);
     active_layer_ = 0;
+    anim_frame_ = 0;
+    anim_paused_ = false;
+    if (image_->is_animated()) {
+        anim_next_tick_ = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(16, image_->frames[0].delay_ms));
+    }
     renderer_.upload_image(*image_, active_layer_);
     apply_auto_color_routing();
 
@@ -196,6 +216,19 @@ void App::cycle_layer(int delta) {
     const size_t n = image_->layer_count();
     const size_t next = (active_layer_ + n + static_cast<size_t>(delta % static_cast<int>(n))) % n;
     set_active_layer(next);
+}
+
+void App::step_anim_frame(int delta) {
+    if (!image_ || !image_->is_animated()) return;
+    anim_paused_ = true;
+    const size_t n = image_->frames.size();
+    const int step = delta % static_cast<int>(n);
+    anim_frame_ = (anim_frame_ + n + static_cast<size_t>(step)) % n;
+    renderer_.update_anim_frame(*image_, anim_frame_);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "Frame %zu / %zu (Paused)", anim_frame_ + 1, n);
+    show_toast(buf);
+    window_.request_redraw();
 }
 
 bool App::ensure_color_manager() {
@@ -368,7 +401,7 @@ std::vector<std::string> App::build_stats_lines() const {
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "File:   %s  [%zu/%zu]",
-                  image_->path.filename().string().c_str(),
+                  path_to_utf8(image_->path.filename()).c_str(),
                   folder_.count() ? (folder_.current_index() + 1) : 0,
                   folder_.count());
     lines.emplace_back(buf);
@@ -404,10 +437,19 @@ std::vector<std::string> App::build_stats_lines() const {
                   static_cast<double>(preloader_.cached_bytes()) / (1024.0 * 1024.0));
     lines.emplace_back(buf);
 
+    if (image_->is_animated()) {
+        std::snprintf(buf, sizeof(buf), "Anim:   Frame %zu / %zu  (%d ms)%s",
+                      anim_frame_ + 1, image_->frames.size(),
+                      image_->frames[anim_frame_].delay_ms,
+                      anim_paused_ ? "  [Paused]" : "");
+        lines.emplace_back(buf);
+    }
+
     int ix = 0, iy = 0;
     float rgba[4]{};
+    const size_t sample_idx = image_->is_animated() ? anim_frame_ : active_layer_;
     if (screen_to_image(mouse_x_, mouse_y_, ix, iy) &&
-        image_->sample_pixel(ix, iy, active_layer_, rgba)) {
+        image_->sample_pixel(ix, iy, sample_idx, rgba)) {
         std::snprintf(buf, sizeof(buf), "Pixel:  (%d, %d)  Raw: R %.4f  G %.4f  B %.4f  A %.4f",
                       ix, iy, rgba[0], rgba[1], rgba[2], rgba[3]);
         lines.emplace_back(buf);
@@ -532,6 +574,22 @@ void App::on_key_down(UINT vk, int mods) {
     case VK_LEFT:
         if (folder_.step_prev()) load_current_folder_image(false);
         break;
+    case VK_SPACE:
+        if (image_ && image_->is_animated()) {
+            anim_paused_ = !anim_paused_;
+            if (!anim_paused_) {
+                anim_next_tick_ = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(std::max(16, image_->frames[anim_frame_].delay_ms));
+            }
+            show_toast(anim_paused_ ? "Paused" : "Playing");
+        }
+        break;
+    case VK_OEM_PERIOD: // '.' step forward one animation frame
+        step_anim_frame(1);
+        break;
+    case VK_OEM_COMMA: // ',' step backward one animation frame
+        step_anim_frame(-1);
+        break;
     case VK_TAB:
         cycle_layer(shift ? -1 : 1);
         break;
@@ -639,7 +697,7 @@ void App::render_frame() {
     HudViewState hs{};
     hs.has_image = image_ != nullptr;
     if (image_) {
-        hs.filename = image_->path.filename().string();
+        hs.filename = path_to_utf8(image_->path.filename());
         hs.format_name = image_->format_name;
         hs.img_w = image_->width;
         hs.img_h = image_->height;

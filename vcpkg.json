@@ -8,6 +8,12 @@
     "tiff",
     "libwebp",
     "openexr",
-    "opencolorio"
+    "opencolorio",
+    {
+      "name": "libavif",
+      "features": ["dav1d"]
+    },
+    "directxtex",
+    "libjxl"
   ]
 }
