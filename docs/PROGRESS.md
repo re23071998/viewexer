@@ -128,3 +128,7 @@
 - **Streaming `image-rs/image-png` Decoder for All PNG & APNG Files (`crates/png_capi/`, `CMakeLists.txt`, `src/loader.cpp`, `.gitignore`)**:
   - Added a lean Rust C-ABI crate (`crates/png_capi`, `png v0.18.1` + `fdeflate`, delay-loaded `viewexer_png.dll`) handling all `.png` and `.apng` files via `BufReader<File>` streaming (zero full-file `std::vector` copy) with Wuffs AVX2 → WIC → `stb_image` fallback.
   - Added streaming row-by-row area-average downscaling (`png::Reader::next_row()`) when `max_dim > 0`, keeping Fit-mode memory flat (`69.0 MB steady / 69.0 MB peak` on 8K PNG; `93.7 MB steady` on 4K `D:\Desktop` navigation) while decoding full-res 8K PNGs ~7.6% faster than Wuffs AVX2 (`509 ms` vs `551 ms`) and adding full APNG frame compositing.
+- **Localized Strip-Based HUD Rendering (`src/hud.h`, `src/hud.cpp`, `src/renderer.h`, `src/renderer.cpp`, `src/app.cpp`)**:
+  - Replaced the single full-window `BuiRaster` (`2.25 × win_w × win_h × 4` CPU RAM) + full-window `hud_tex_` DX11 texture with small localized HUD strips (empty prompt, top-right window buttons, bottom bar, side Prev/Next pills, tooltips) rendered via a single reusable small `strip_raster_` and uploaded as individual GPU quads.
+  - Full-window `full_raster_` is now allocated only while a popup panel (`Details`, `Histogram`, or `OCIO`) is open and freed immediately upon closing or hiding the HUD.
+  - Verified idle RAM (no image open): **12.3 MB normal / 12.4 MB maximized** (down from **68–80 MB** maximized).

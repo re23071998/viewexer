@@ -193,8 +193,7 @@ void Renderer::shutdown() {
     }
     image_srv_.Reset();
     image_tex_.Reset();
-    hud_srv_.Reset();
-    hud_tex_.Reset();
+    hud_quads_.clear();
     rtv_.Reset();
     swapchain_.Reset();
     ctx_.Reset();
@@ -521,29 +520,50 @@ void Renderer::clear_ocio_shader() {
     active_ocio_ = nullptr;
 }
 
-void Renderer::upload_hud(const uint32_t* argb_premul, int width, int height) {
-    if (!device_ || !argb_premul || width <= 0 || height <= 0) return;
+void Renderer::clear_hud() {
+    hud_quads_.clear();
+}
 
-    if (!hud_tex_ || width != hud_w_ || height != hud_h_) {
-        hud_srv_.Reset();
-        hud_tex_.Reset();
-        hud_w_ = width;
-        hud_h_ = height;
+void Renderer::upload_hud_quads(const std::vector<HudQuadUpload>& quads) {
+    if (!device_) return;
+    hud_quads_.resize(quads.size());
 
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = static_cast<UINT>(width);
-        td.Height = static_cast<UINT>(height);
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(device_->CreateTexture2D(&td, nullptr, &hud_tex_))) return;
-        if (FAILED(device_->CreateShaderResourceView(hud_tex_.Get(), nullptr, &hud_srv_))) return;
+    for (size_t i = 0; i < quads.size(); ++i) {
+        const auto& src = quads[i];
+        auto& dst = hud_quads_[i];
+        dst.x = src.x;
+        dst.y = src.y;
+        if (!src.pixels || src.w <= 0 || src.h <= 0) {
+            dst.w = 0;
+            dst.h = 0;
+            dst.srv.Reset();
+            dst.tex.Reset();
+            continue;
+        }
+        if (!dst.tex || src.w != dst.w || src.h != dst.h) {
+            dst.srv.Reset();
+            dst.tex.Reset();
+            dst.w = src.w;
+            dst.h = src.h;
+
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(src.w);
+            td.Height = static_cast<UINT>(src.h);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &dst.tex)) ||
+                FAILED(device_->CreateShaderResourceView(dst.tex.Get(), nullptr, &dst.srv))) {
+                dst.w = 0;
+                dst.h = 0;
+                continue;
+            }
+        }
+        ctx_->UpdateSubresource(dst.tex.Get(), 0, nullptr, src.pixels, static_cast<UINT>(src.w) * 4u, 0);
     }
-
-    ctx_->UpdateSubresource(hud_tex_.Get(), 0, nullptr, argb_premul, static_cast<UINT>(width) * 4u, 0);
 }
 
 void Renderer::render(const RenderParams& params) {
@@ -632,23 +652,31 @@ void Renderer::render(const RenderParams& params) {
         }
     }
 
-    // 2. Draw transparent HUD overlay
-    if (params.draw_hud && hud_srv_) {
-        ImageCB cb{};
-        cb.rect_ndc[0] = 0.0f;
-        cb.rect_ndc[1] = 0.0f;
-        cb.rect_ndc[2] = 1.0f;
-        cb.rect_ndc[3] = 1.0f;
-        cb.win_size[0] = static_cast<float>(width_);
-        cb.win_size[1] = static_cast<float>(height_);
-        write_cb(cb);
-
+    // 2. Draw transparent HUD overlay quads
+    if (params.draw_hud && !hud_quads_.empty()) {
+        const float win_w = static_cast<float>(std::max(width_, 1));
+        const float win_h = static_cast<float>(std::max(height_, 1));
         ID3D11SamplerState* sampler = sampler_point_.Get();
         ctx_->OMSetBlendState(blend_premul_.Get(), nullptr, 0xFFFFFFFF);
         ctx_->PSSetShader(hud_ps_.Get(), nullptr, 0);
-        ctx_->PSSetShaderResources(0, 1, hud_srv_.GetAddressOf());
         ctx_->PSSetSamplers(0, 1, &sampler);
-        ctx_->Draw(4, 0);
+
+        for (const auto& q : hud_quads_) {
+            if (!q.srv || q.w <= 0 || q.h <= 0) continue;
+            const float cx_px = static_cast<float>(q.x) + static_cast<float>(q.w) * 0.5f;
+            const float cy_px = static_cast<float>(q.y) + static_cast<float>(q.h) * 0.5f;
+            ImageCB cb{};
+            cb.rect_ndc[0] = (cx_px / win_w) * 2.0f - 1.0f;
+            cb.rect_ndc[1] = 1.0f - (cy_px / win_h) * 2.0f;
+            cb.rect_ndc[2] = static_cast<float>(q.w) / win_w;
+            cb.rect_ndc[3] = static_cast<float>(q.h) / win_h;
+            cb.win_size[0] = win_w;
+            cb.win_size[1] = win_h;
+            write_cb(cb);
+
+            ctx_->PSSetShaderResources(0, 1, q.srv.GetAddressOf());
+            ctx_->Draw(4, 0);
+        }
     }
 
     ID3D11ShaderResourceView* null_srv = nullptr;

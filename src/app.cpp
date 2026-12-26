@@ -1492,7 +1492,15 @@ void App::render_frame() {
 
     const bool draw_hud = hud_.has_visible_content(hs);
     if (draw_hud && hud_.render(window_.width(), window_.height(), hs)) {
-        renderer_.upload_hud(hud_.pixels(), hud_.width(), hud_.height());
+        std::vector<HudQuadUpload> quads;
+        quads.reserve(hud_.layers().size());
+        for (const auto& layer : hud_.layers()) {
+            quads.push_back(HudQuadUpload{layer.x, layer.y, layer.w, layer.h, layer.pixels.data()});
+        }
+        renderer_.upload_hud_quads(quads);
+    } else if (!draw_hud) {
+        hud_.release_unused_buffers();
+        renderer_.clear_hud();
     }
 
     RenderParams rp{};

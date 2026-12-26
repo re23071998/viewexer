@@ -58,6 +58,14 @@ struct HudOcioState {
     std::vector<std::string> views;
 };
 
+struct HudLayer {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> pixels;
+};
+
 struct HudViewState {
     bool has_image = false;
     bool is_fullscreen = false;
@@ -125,7 +133,9 @@ public:
     bool update_tooltip_timer();
 
     bool render(int win_w, int win_h, const HudViewState& state);
+    void release_unused_buffers();
 
+    const std::vector<HudLayer>& layers() const { return layers_; }
     const uint32_t* pixels() const;
     int width() const { return width_; }
     int height() const { return height_; }
@@ -178,14 +188,21 @@ private:
     void draw_empty_prompt(int win_w, int win_h, const HudViewState& state);
     void draw_top_buttons(int win_w, const HudViewState& state);
     void draw_side_buttons(int win_w, int win_h);
+    void draw_side_pill_rect(SideBtn id, bool is_next, const RectI& r);
     void draw_info_panel(int win_w, int win_h, const HudViewState& state);
     void draw_histogram_panel(int win_w, int win_h, const HudViewState& state);
     void draw_ocio_panel(int win_w, int win_h, const HudViewState& state);
     void draw_bottom_bar(int win_w, int win_h, const HudViewState& state);
+    bool compute_tooltip_layout(int win_w, int win_h, const HudViewState& state,
+                                const char*& out_text, int& out_tx, int& out_ty,
+                                int& out_tw, int& out_th) const;
     void draw_tooltip(int win_w, int win_h, const HudViewState& state);
 
     HudCallbacks cb_;
     BuiRaster* raster_ = nullptr;
+    BuiRaster* strip_raster_ = nullptr;
+    BuiRaster* full_raster_ = nullptr;
+    std::vector<HudLayer> layers_;
 
     int width_ = 0;
     int height_ = 0;

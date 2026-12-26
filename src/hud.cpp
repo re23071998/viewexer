@@ -170,10 +170,25 @@ bool HudOverlay::init(HudCallbacks cb) {
 }
 
 void HudOverlay::shutdown() {
-    if (raster_) {
-        BUI_raster_free(raster_);
-        raster_ = nullptr;
+    raster_ = nullptr;
+    if (strip_raster_) {
+        BUI_raster_free(strip_raster_);
+        strip_raster_ = nullptr;
     }
+    if (full_raster_) {
+        BUI_raster_free(full_raster_);
+        full_raster_ = nullptr;
+    }
+    layers_.clear();
+}
+
+void HudOverlay::release_unused_buffers() {
+    if (full_raster_) {
+        BUI_raster_free(full_raster_);
+        full_raster_ = nullptr;
+    }
+    raster_ = nullptr;
+    layers_.clear();
 }
 
 HudOverlay::TopBtn HudOverlay::hit_test_top_buttons(int x, int y, int win_w) const {
@@ -664,42 +679,44 @@ void HudOverlay::draw_top_buttons(int win_w, const HudViewState& state) {
     }
 }
 
-void HudOverlay::draw_side_buttons(int win_w, int win_h) {
-    auto draw_nav_pill = [&](SideBtn id, bool visible, bool is_next) {
-        if (!visible) return;
-        const RectI r = compute_side_button(id, win_w, win_h);
-        if (r.w <= 0 || r.h <= 0) return;
+void HudOverlay::draw_side_pill_rect(SideBtn id, bool is_next, const RectI& r) {
+    if (r.w <= 0 || r.h <= 0) return;
 
-        const bool hov = (hovered_side_btn_ == id);
-        const float bg[4] = {
-            hov ? 0.16f : 0.08f,
-            hov ? 0.16f : 0.08f,
-            hov ? 0.18f : 0.09f,
-            hov ? 0.84f : 0.62f,
-        };
-        const float outline[4] = {1.0f, 1.0f, 1.0f, hov ? 0.28f : 0.14f};
-        const float icon_col[4] = {1.0f, 1.0f, 1.0f, hov ? 0.96f : 0.80f};
-
-        BUI_raster_widget(raster_,
-                          static_cast<float>(r.x), static_cast<float>(r.y),
-                          static_cast<float>(r.w), static_cast<float>(r.h),
-                          6.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
-
-        const float cx = r.x + r.w * 0.5f;
-        const float cy = r.y + r.h * 0.5f;
-        if (!is_next) {
-            // Prev chevron '<'
-            BUI_raster_line(raster_, cx + 3.0f, cy - 7.0f, cx - 3.5f, cy, 1.75f, icon_col);
-            BUI_raster_line(raster_, cx - 3.5f, cy, cx + 3.0f, cy + 7.0f, 1.75f, icon_col);
-        } else {
-            // Next chevron '>'
-            BUI_raster_line(raster_, cx - 3.0f, cy - 7.0f, cx + 3.5f, cy, 1.75f, icon_col);
-            BUI_raster_line(raster_, cx + 3.5f, cy, cx - 3.0f, cy + 7.0f, 1.75f, icon_col);
-        }
+    const bool hov = (hovered_side_btn_ == id);
+    const float bg[4] = {
+        hov ? 0.16f : 0.08f,
+        hov ? 0.16f : 0.08f,
+        hov ? 0.18f : 0.09f,
+        hov ? 0.84f : 0.62f,
     };
+    const float outline[4] = {1.0f, 1.0f, 1.0f, hov ? 0.28f : 0.14f};
+    const float icon_col[4] = {1.0f, 1.0f, 1.0f, hov ? 0.96f : 0.80f};
 
-    draw_nav_pill(SideBtn::Prev, can_prev_ && left_visible_, false);
-    draw_nav_pill(SideBtn::Next, can_next_ && right_visible_, true);
+    BUI_raster_widget(raster_,
+                      static_cast<float>(r.x), static_cast<float>(r.y),
+                      static_cast<float>(r.w), static_cast<float>(r.h),
+                      6.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+
+    const float cx = r.x + r.w * 0.5f;
+    const float cy = r.y + r.h * 0.5f;
+    if (!is_next) {
+        // Prev chevron '<'
+        BUI_raster_line(raster_, cx + 3.0f, cy - 7.0f, cx - 3.5f, cy, 1.75f, icon_col);
+        BUI_raster_line(raster_, cx - 3.5f, cy, cx + 3.0f, cy + 7.0f, 1.75f, icon_col);
+    } else {
+        // Next chevron '>'
+        BUI_raster_line(raster_, cx - 3.0f, cy - 7.0f, cx + 3.5f, cy, 1.75f, icon_col);
+        BUI_raster_line(raster_, cx + 3.5f, cy, cx - 3.0f, cy + 7.0f, 1.75f, icon_col);
+    }
+}
+
+void HudOverlay::draw_side_buttons(int win_w, int win_h) {
+    if (can_prev_ && left_visible_) {
+        draw_side_pill_rect(SideBtn::Prev, false, compute_side_button(SideBtn::Prev, win_w, win_h));
+    }
+    if (can_next_ && right_visible_) {
+        draw_side_pill_rect(SideBtn::Next, true, compute_side_button(SideBtn::Next, win_w, win_h));
+    }
 }
 
 void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state) {
@@ -1615,8 +1632,10 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
     }
 }
 
-void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
-    if (!tooltip_visible_) return;
+bool HudOverlay::compute_tooltip_layout(int win_w, int win_h, const HudViewState& state,
+                                        const char*& out_text, int& out_tx, int& out_ty,
+                                        int& out_tw, int& out_th) const {
+    if (!tooltip_visible_) return false;
     const char* text = nullptr;
     RectI anchor{};
     bool place_beside_right = false;
@@ -1637,7 +1656,7 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
         text = "Open Image (Ctrl+O)";
         anchor = open_btn_rect_;
     } else if (state.has_image && hovered_ocio_item_ >= 0) {
-        return;
+        return false;
     } else if (state.has_image && hovered_info_close_ && info_close_rect_.w > 0) {
         text = "Close Details";
         anchor = info_close_rect_;
@@ -1715,7 +1734,7 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
         }
     }
 
-    if (!text || anchor.w <= 0 || anchor.h <= 0) return;
+    if (!text || anchor.w <= 0 || anchor.h <= 0) return false;
 
     const int len = static_cast<int>(std::strlen(text));
     const float font_sz = 11.5f;
@@ -1744,6 +1763,21 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
     tx = std::clamp(tx, margin, std::max(margin, win_w - tip_w - margin));
     ty = std::clamp(ty, 6, std::max(6, win_h - tip_h - 6));
 
+    out_text = text;
+    out_tx = tx;
+    out_ty = ty;
+    out_tw = tip_w;
+    out_th = tip_h;
+    return true;
+}
+
+void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
+    const char* text = nullptr;
+    int tx = 0, ty = 0, tip_w = 0, tip_h = 0;
+    if (!compute_tooltip_layout(win_w, win_h, state, text, tx, ty, tip_w, tip_h)) return;
+
+    const int len = static_cast<int>(std::strlen(text));
+    constexpr float font_sz = 11.5f;
     BUI_raster_set_clip(raster_, 0, 0, 0, 0);
     const float bg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
     const float outline[4] = {1.0f, 1.0f, 1.0f, 0.18f};
@@ -1757,35 +1791,170 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
 }
 
 bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
+    layers_.clear();
     if (win_w <= 0 || win_h <= 0) return false;
-    if (!has_visible_content(state)) return false;
-
-    if (win_w != width_ || win_h != height_) {
-        width_ = win_w;
-        height_ = win_h;
+    if (!has_visible_content(state)) {
+        release_unused_buffers();
+        return false;
     }
 
-    if (!raster_) {
-        raster_ = BUI_raster_create(win_w, win_h);
-        BUI_raster_set_alpha(raster_, 1);
-    }
+    width_ = win_w;
+    height_ = win_h;
 
-    BUI_raster_begin_frame(raster_, win_w, win_h);
-    BUI_raster_clear(raster_, 0, 0, win_w, win_h);
+    const bool need_full = state.has_image && (info_open_ || hist_open_ || ocio_open_);
 
-    draw_empty_prompt(win_w, win_h, state);
-    if (state.has_image) {
+    if (need_full) {
+        if (!full_raster_) {
+            full_raster_ = BUI_raster_create(win_w, win_h);
+            BUI_raster_set_alpha(full_raster_, 1);
+        }
+        raster_ = full_raster_;
+        BUI_raster_begin_frame(raster_, win_w, win_h);
+        BUI_raster_clear(raster_, 0, 0, win_w, win_h);
+
+        draw_empty_prompt(win_w, win_h, state);
         draw_side_buttons(win_w, win_h);
         draw_info_panel(win_w, win_h, state);
         draw_histogram_panel(win_w, win_h, state);
         draw_ocio_panel(win_w, win_h, state);
         draw_bottom_bar(win_w, win_h, state);
-    }
-    draw_top_buttons(win_w, state);
-    draw_tooltip(win_w, win_h, state);
+        draw_top_buttons(win_w, state);
+        draw_tooltip(win_w, win_h, state);
 
-    BUI_raster_end_frame(raster_);
-    return true;
+        BUI_raster_end_frame(raster_);
+
+        if (const uint32_t* px = BUI_raster_pixels(raster_)) {
+            HudLayer layer{};
+            layer.x = 0;
+            layer.y = 0;
+            layer.w = win_w;
+            layer.h = win_h;
+            layer.pixels.assign(px, px + static_cast<size_t>(win_w) * static_cast<size_t>(win_h));
+            layers_.push_back(std::move(layer));
+        }
+        return !layers_.empty();
+    }
+
+    // Fast low-memory strip path: free full-window rasterizer and render only the small active HUD strips.
+    if (full_raster_) {
+        BUI_raster_free(full_raster_);
+        full_raster_ = nullptr;
+    }
+    info_panel_rect_ = {};
+    info_close_rect_ = {};
+    hist_panel_rect_ = {};
+    hist_close_rect_ = {};
+    ocio_panel_rect_ = {};
+    ocio_close_rect_ = {};
+    ocio_toggle_rect_ = {};
+    ocio_list_rect_ = {};
+    for (auto& r : ocio_row_rects_) r = {};
+
+    auto render_strip = [&](int sx, int sy, int sw, int sh, auto&& draw_fn) {
+        if (sw <= 0 || sh <= 0) return;
+        if (!strip_raster_) {
+            strip_raster_ = BUI_raster_create(sw, sh);
+            BUI_raster_set_alpha(strip_raster_, 1);
+        }
+        raster_ = strip_raster_;
+        BUI_raster_begin_frame(raster_, sw, sh);
+        BUI_raster_clear(raster_, 0, 0, sw, sh);
+        draw_fn();
+        BUI_raster_end_frame(raster_);
+        if (const uint32_t* px = BUI_raster_pixels(raster_)) {
+            HudLayer layer{};
+            layer.x = sx;
+            layer.y = sy;
+            layer.w = sw;
+            layer.h = sh;
+            layer.pixels.assign(px, px + static_cast<size_t>(sw) * static_cast<size_t>(sh));
+            layers_.push_back(std::move(layer));
+        }
+    };
+
+    // 1. Empty prompt (only when no image is open)
+    if (!state.has_image) {
+        if (win_w >= 180 && win_h >= 100) {
+            const int pw = std::min(win_w, 360);
+            const int ph = std::min(win_h, 120);
+            const int ox = (win_w - pw) / 2;
+            const int oy = (win_h - ph) / 2;
+            render_strip(ox, oy, pw, ph, [&]() {
+                draw_empty_prompt(pw, ph, state);
+            });
+            if (open_btn_rect_.w > 0) {
+                open_btn_rect_.x += ox;
+                open_btn_rect_.y += oy;
+            }
+        } else {
+            open_btn_rect_ = {};
+        }
+    } else {
+        open_btn_rect_ = {};
+        hovered_open_btn_ = false;
+    }
+
+    // 2. Side Prev/Next pills
+    if (state.has_image) {
+        auto emit_pill = [&](SideBtn id, bool visible, bool is_next) {
+            if (!visible) return;
+            const RectI r = compute_side_button(id, win_w, win_h);
+            if (r.w <= 0 || r.h <= 0) return;
+            const int pad = 2;
+            render_strip(r.x - pad, r.y - pad, r.w + pad * 2, r.h + pad * 2, [&]() {
+                draw_side_pill_rect(id, is_next, RectI{pad, pad, r.w, r.h});
+            });
+        };
+        emit_pill(SideBtn::Prev, can_prev_ && left_visible_, false);
+        emit_pill(SideBtn::Next, can_next_ && right_visible_, true);
+
+        // 3. Bottom bar strip
+        if (bottom_visible_ && win_h >= kBarH) {
+            const int bar_y = win_h - kBarH;
+            render_strip(0, bar_y, win_w, kBarH, [&]() {
+                draw_bottom_bar(win_w, kBarH, state);
+            });
+            if (filename_btn_rect_.w > 0) {
+                filename_btn_rect_.y += bar_y;
+            }
+        } else {
+            filename_btn_rect_ = {};
+        }
+    } else {
+        filename_btn_rect_ = {};
+    }
+
+    // 4. Top-right window buttons strip
+    if (top_visible_ && win_w >= kBtnW * 3) {
+        const int tw = kBtnW * 3;
+        render_strip(win_w - tw, 0, tw, kBtnH, [&]() {
+            draw_top_buttons(tw, state);
+        });
+    }
+
+    // 5. Tooltip strip (if active)
+    {
+        const char* tip_text = nullptr;
+        int tx = 0, ty = 0, tw = 0, th = 0;
+        if (compute_tooltip_layout(win_w, win_h, state, tip_text, tx, ty, tw, th)) {
+            const int pad = 2;
+            const int len = static_cast<int>(std::strlen(tip_text));
+            render_strip(tx - pad, ty - pad, tw + pad * 2, th + pad * 2, [&]() {
+                constexpr float font_sz = 11.5f;
+                const float bg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
+                const float outline[4] = {1.0f, 1.0f, 1.0f, 0.18f};
+                const float fg[4] = {1.0f, 1.0f, 1.0f, 0.92f};
+                BUI_raster_widget(raster_, static_cast<float>(pad), static_cast<float>(pad),
+                                  static_cast<float>(tw), static_cast<float>(th),
+                                  5.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                draw_centered_text(raster_, static_cast<float>(pad), static_cast<float>(pad),
+                                   static_cast<float>(tw), static_cast<float>(th),
+                                   tip_text, len, 0, font_sz, fg);
+            });
+        }
+    }
+
+    return !layers_.empty();
 }
 
 const uint32_t* HudOverlay::pixels() const {

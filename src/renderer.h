@@ -15,6 +15,14 @@
 
 namespace viewexer {
 
+struct HudQuadUpload {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    const uint32_t* pixels = nullptr;
+};
+
 struct RenderParams {
     int win_w = 1;
     int win_h = 1;
@@ -52,7 +60,8 @@ public:
     void clear_ocio_shader();
     bool has_active_ocio_shader() const { return active_ocio_ != nullptr; }
 
-    void upload_hud(const uint32_t* argb_premul, int width, int height);
+    void upload_hud_quads(const std::vector<HudQuadUpload>& quads);
+    void clear_hud();
     void render(const RenderParams& params);
 
 private:
@@ -93,10 +102,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> image_srv_;
     bool image_single_channel_ = false;
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> hud_tex_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hud_srv_;
-    int hud_w_ = 0;
-    int hud_h_ = 0;
+    struct HudGpuQuad {
+        int x = 0;
+        int y = 0;
+        int w = 0;
+        int h = 0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    std::vector<HudGpuQuad> hud_quads_;
 
     mutable std::mutex ocio_mtx_;
     std::unordered_map<std::string, OcioPipeline> ocio_cache_;
