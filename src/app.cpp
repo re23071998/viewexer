@@ -37,6 +37,13 @@ const char* alpha_bg_name(AlphaBgMode m) {
     return "Checkerboard";
 }
 
+bool is_vfx_or_game_texture_path(const std::filesystem::path& path) {
+    std::wstring ext = path.extension().wstring();
+    for (wchar_t& c : ext) c = static_cast<wchar_t>(std::towlower(c));
+    return ext == L".exr" || ext == L".tx" || ext == L".dds" ||
+           ext == L".hdr" || ext == L".tga";
+}
+
 bool is_fileshelf_exe_name(const wchar_t* name) {
     if (!name || !*name) return false;
     return _wcsicmp(name, L"fileshelf.exe") == 0 ||
@@ -396,6 +403,7 @@ void App::apply_loaded_image(std::shared_ptr<const ImageData> img, bool autofit,
     }
     renderer_.upload_image(*image_, active_layer_);
     if (!is_preview) {
+        ignore_alpha_ = is_vfx_or_game_texture_path(image_->path);
         apply_auto_color_routing();
     } else {
         ocio_enabled_ = false;
@@ -1422,8 +1430,18 @@ void App::on_key_down(UINT vk, int mods) {
         set_exposure(0.0f);
         break;
     case 'P':
-        premult_alpha_ = !premult_alpha_;
-        show_toast(premult_alpha_ ? "Alpha: Premultiplied" : "Alpha: Straight");
+        if (ignore_alpha_) {
+            ignore_alpha_ = false;
+            premult_alpha_ = false;
+            show_toast("Alpha: Straight");
+        } else if (!premult_alpha_) {
+            premult_alpha_ = true;
+            show_toast("Alpha: Premultiplied");
+        } else {
+            ignore_alpha_ = true;
+            premult_alpha_ = false;
+            show_toast("Alpha: Ignored (Opaque RGB)");
+        }
         window_.request_redraw();
         break;
     case 'T':
@@ -1519,6 +1537,7 @@ void App::render_frame() {
     rp.channel = channel_;
     rp.alpha_bg = alpha_bg_;
     rp.premultiplied_alpha = premult_alpha_;
+    rp.ignore_alpha = ignore_alpha_;
     rp.use_ocio = ocio_enabled_ && renderer_.has_active_ocio_shader();
     rp.draw_hud = draw_hud;
 

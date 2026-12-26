@@ -132,3 +132,6 @@
   - Replaced the single full-window `BuiRaster` (`2.25 × win_w × win_h × 4` CPU RAM) + full-window `hud_tex_` DX11 texture with small localized HUD strips (empty prompt, top-right window buttons, bottom bar, side Prev/Next pills, tooltips) rendered via a single reusable small `strip_raster_` and uploaded as individual GPU quads.
   - Full-window `full_raster_` is now allocated only while a popup panel (`Details`, `Histogram`, or `OCIO`) is open and freed immediately upon closing or hiding the HUD.
   - Verified idle RAM (no image open): **12.3 MB normal / 12.4 MB maximized** (down from **68–80 MB** maximized).
+- **Opaque RGB Default for VFX & Game Textures (`src/shaders/image_ps.hlsl`, `src/renderer.*`, `src/app.*`)**:
+  - Added an `ignore_alpha` shader flag (`flags & 4`) enabled automatically for VFX and game texture formats (`.exr`, `.tx`, `.dds`, `.hdr`, `.tga`) so packed roughness/metallic/AO/mask data in the alpha channel is not composited as transparency in RGB view, while keeping Alpha channel inspection (`A`) intact.
+  - Updated `P` to cycle `Ignored (Opaque RGB)` → `Straight` → `Premultiplied` for on-the-fly override on any image.

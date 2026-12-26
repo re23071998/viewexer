@@ -44,6 +44,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 tex = src_tex.Sample(src_sampler, uv);
     bool is_data_layer = (flags & 1) != 0;
     bool is_single_ch  = (flags & 2) != 0;
+    bool ignore_alpha  = (flags & 4) != 0;
     float3 rgb = is_single_ch ? tex.rrr : tex.rgb;
     float a = is_single_ch ? 1.0f : saturate(tex.a);
 
@@ -65,8 +66,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (channel_mode == 2) return float4(rgb.g, rgb.g, rgb.g, 1.0f);
     if (channel_mode == 3) return float4(rgb.b, rgb.b, rgb.b, 1.0f);
 
-    float3 bg = bg_color(pos.xy);
-    float3 out_rgb = (premult != 0) ? (rgb + bg * (1.0f - a)) : lerp(bg, rgb, a);
+    float3 out_rgb = rgb;
+    if (!ignore_alpha) {
+        float3 bg = bg_color(pos.xy);
+        out_rgb = (premult != 0) ? (rgb + bg * (1.0f - a)) : lerp(bg, rgb, a);
+    }
     out_rgb = saturate(out_rgb + dither_noise(pos.xy));
     return float4(out_rgb, 1.0f);
 }

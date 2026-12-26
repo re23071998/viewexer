@@ -27,7 +27,7 @@ struct alignas(16) ImageCB {
     int32_t alpha_bg;      // 0=checker, 1=black, 2=gray, 3=white
     int32_t premult;       // 0=straight, 1=premultiplied
     int32_t is_float;      // 1 if linear float texture
-    int32_t flags;         // bit 0: is_data_layer, bit 1: is_single_channel
+    int32_t flags;         // bit 0: is_data_layer, bit 1: is_single_channel, bit 2: ignore_alpha
 };
 
 constexpr const char* kImagePSPrefix = R"hlsl(
@@ -79,6 +79,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 tex = src_tex.Sample(src_sampler, uv);
     bool is_data_layer = (flags & 1) != 0;
     bool is_single_ch  = (flags & 2) != 0;
+    bool ignore_alpha  = (flags & 4) != 0;
     float3 rgb = is_single_ch ? tex.rrr : tex.rgb;
     float a = is_single_ch ? 1.0f : saturate(tex.a);
 
@@ -109,8 +110,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (channel_mode == 2) return float4(rgb.g, rgb.g, rgb.g, 1.0f);
     if (channel_mode == 3) return float4(rgb.b, rgb.b, rgb.b, 1.0f);
 
-    float3 bg = bg_color(pos.xy);
-    float3 out_rgb = (premult != 0) ? (rgb + bg * (1.0f - a)) : lerp(bg, rgb, a);
+    float3 out_rgb = rgb;
+    if (!ignore_alpha) {
+        float3 bg = bg_color(pos.xy);
+        out_rgb = (premult != 0) ? (rgb + bg * (1.0f - a)) : lerp(bg, rgb, a);
+    }
     out_rgb = saturate(out_rgb + dither_noise(pos.xy));
     return float4(out_rgb, 1.0f);
 }
@@ -612,7 +616,9 @@ void Renderer::render(const RenderParams& params) {
         cb.alpha_bg = static_cast<int32_t>(params.alpha_bg);
         cb.premult = params.premultiplied_alpha ? 1 : 0;
         cb.is_float = params.is_float_image ? 1 : 0;
-        cb.flags = (params.is_data_layer ? 1 : 0) | (image_single_channel_ ? 2 : 0);
+        cb.flags = (params.is_data_layer ? 1 : 0) |
+                   (image_single_channel_ ? 2 : 0) |
+                   (params.ignore_alpha ? 4 : 0);
         write_cb(cb);
 
         ID3D11SamplerState* sampler = (params.zoom >= 4.0f) ? sampler_point_.Get() : sampler_linear_.Get();

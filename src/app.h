@@ -119,6 +119,7 @@ private:
     ChannelMode channel_ = ChannelMode::RGB;
     AlphaBgMode alpha_bg_ = AlphaBgMode::Black;
     bool premult_alpha_ = false;
+    bool ignore_alpha_ = false;
 
     bool show_stats_ = false;
     int mouse_x_ = -1;
