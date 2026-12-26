@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwctype>
 #include <numeric>
 
 namespace viewexer {
@@ -175,6 +176,8 @@ int App::run() {
     while (true) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                shutting_down_.store(true);
+                if (ocio_warm_thread_.joinable()) ocio_warm_thread_.join();
                 preloader_.clear();
                 hud_.shutdown();
                 renderer_.shutdown();
@@ -222,7 +225,10 @@ bool App::open_path(const std::filesystem::path& path, bool autofit, bool prefer
         return false;
     }
     load_current_folder_image(autofit);
-    return image_ != nullptr;
+    if (folder_.has_ocio_files()) {
+        start_ocio_background_warm();
+    }
+    return image_ != nullptr || is_showing_preview_ || load_generation_ > 0;
 }
 
 void App::open_file_dialog() {
@@ -298,11 +304,23 @@ void App::load_current_folder_image(bool autofit) {
         return;
     }
 
-    // Cache miss: show Windows' existing cached Shell thumbnail immediately if available
-    // (SIIGBF_INCACHEONLY -> 0 disk writes, <2 ms) while full-res decodes off the UI thread.
-    if (auto thumb = load_cached_shell_thumbnail(path, 512)) {
-        auto preview = std::make_shared<ImageData>(std::move(*thumb));
-        apply_loaded_image(std::move(preview), false, true);
+    // Cache miss: for everyday 8-bit formats, show Windows' existing cached Shell thumbnail
+    // immediately (SIIGBF_INCACHEONLY -> 0 disk writes, <2 ms) while full-res decodes off the UI thread.
+    // Skip for float/OCIO texture formats (.exr/.tx/.hdr/.tif) so they never flash an 8-bit
+    // un-tonemapped thumbnail with OCIO OFF before popping to ACES OCIO ON.
+    std::wstring ext_lower = path.extension().wstring();
+    for (wchar_t& c : ext_lower) c = static_cast<wchar_t>(std::towlower(c));
+    const bool is_ocio_texture =
+        (ext_lower == L".exr" || ext_lower == L".tx" || ext_lower == L".hdr" ||
+         ext_lower == L".tif" || ext_lower == L".tiff");
+
+    if (!is_ocio_texture) {
+        if (auto thumb = load_cached_shell_thumbnail(path, 1024)) {
+            auto preview = std::make_shared<ImageData>(std::move(*thumb));
+            apply_loaded_image(std::move(preview), false, true);
+        } else {
+            window_.set_title(path.filename().wstring() + L" - viewexer");
+        }
     } else {
         window_.set_title(path.filename().wstring() + L" - viewexer");
     }
@@ -388,6 +406,14 @@ void App::on_async_ready() {
 
 void App::schedule_adjacent_prefetch() {
     if (folder_.count() <= 1) return;
+    if (folder_.has_ocio_files()) {
+        // Keep RAM flat and avoid HDD seek contention in VFX/texture folders;
+        // still drop any stale cached entries from earlier folders.
+        const auto& cur = folder_.current_path();
+        preloader_.prefetch({}, cur.empty() ? std::vector<std::filesystem::path>{}
+                                            : std::vector<std::filesystem::path>{cur});
+        return;
+    }
     std::vector<std::filesystem::path> targets;
     std::vector<std::filesystem::path> keep;
 
@@ -395,7 +421,7 @@ void App::schedule_adjacent_prefetch() {
     if (!cur.empty()) keep.push_back(cur);
 
     const int d = (nav_dir_ < 0) ? -1 : 1;
-    const int offsets[3] = {d, d * 2, -d};
+    const int offsets[2] = {d, -d};
     for (int off : offsets) {
         auto p = folder_.peek_offset(off);
         if (!p.empty() && std::find(keep.begin(), keep.end(), p) == keep.end()) {
@@ -442,6 +468,7 @@ void App::step_anim_frame(int delta) {
 }
 
 bool App::ensure_color_manager() {
+    std::lock_guard<std::mutex> lock(ocio_init_mtx_);
     if (color_mgr_.is_ready()) return true;
     if (ocio_attempted_init_) return false;
     ocio_attempted_init_ = true;
@@ -452,6 +479,36 @@ bool App::ensure_color_manager() {
         return true;
     }
     return false;
+}
+
+void App::start_ocio_background_warm() {
+    bool expected = false;
+    if (!ocio_warm_started_.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    ocio_warm_thread_ = std::thread([this]() {
+        if (shutting_down_.load()) return;
+        if (!ensure_color_manager()) return;
+
+        const std::string disp = color_mgr_.default_display();
+        const std::string view = color_mgr_.default_view();
+        const std::vector<std::string> common_inputs = {
+            color_mgr_.default_linear_space(),
+            "scene-linear Rec.709-sRGB",
+            "Linear Rec.709 (sRGB)",
+            "Raw",
+        };
+        const auto& available = color_mgr_.color_spaces();
+        for (const auto& cs : common_inputs) {
+            if (shutting_down_.load()) return;
+            if (cs.empty()) continue;
+            if (std::find(available.begin(), available.end(), cs) == available.end()) continue;
+            auto shader = color_mgr_.build_gpu_shader(cs, disp, view);
+            if (shader.valid() && !shutting_down_.load()) {
+                renderer_.precompile_ocio_shader(shader);
+            }
+        }
+    });
 }
 
 void App::apply_auto_color_routing() {
@@ -483,6 +540,10 @@ void App::apply_auto_color_routing() {
 void App::rebuild_ocio_shader() {
     if (!ocio_enabled_ || !ensure_color_manager()) {
         renderer_.clear_ocio_shader();
+        return;
+    }
+    const std::string key = ocio_input_space_ + "|" + ocio_display_ + "|" + ocio_view_;
+    if (renderer_.activate_cached_ocio_shader(key)) {
         return;
     }
     auto shader = color_mgr_.build_gpu_shader(ocio_input_space_, ocio_display_, ocio_view_);

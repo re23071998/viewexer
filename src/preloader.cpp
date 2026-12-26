@@ -7,12 +7,9 @@ namespace viewexer {
 
 ImagePreloader::ImagePreloader(size_t max_cache_bytes)
     : max_bytes_(max_cache_bytes) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned n_workers = std::clamp(hw >= 4 ? 3u : 2u, 2u, 3u);
-    workers_.reserve(n_workers);
-    for (unsigned i = 0; i < n_workers; ++i) {
-        workers_.emplace_back(&ImagePreloader::worker_loop, this);
-    }
+    // Single background decode worker avoids 3x simultaneous transient decode buffers
+    // (~300 MB spikes on 4K/8K PNGs) and prevents HDD head thrashing.
+    workers_.emplace_back(&ImagePreloader::worker_loop, this);
 }
 
 ImagePreloader::~ImagePreloader() {
@@ -129,6 +126,14 @@ void ImagePreloader::prefetch(const std::vector<std::filesystem::path>& targets,
     for (const auto& t : targets) {
         const std::wstring k = normalize_key(t);
         if (cache_.find(k) != cache_.end() || in_flight_.find(k) != in_flight_.end()) {
+            continue;
+        }
+        // Skip background prefetching huge files (>24 MiB on disk, e.g. 8K/16K EXR & 8K PNG)
+        // whose uncompressed buffers wouldn't fit in the cache anyway—avoids 1+ GB transient RAM spikes
+        // and keeps HDD/CPU bandwidth free for the active image.
+        std::error_code ec;
+        const auto fsize = std::filesystem::file_size(t, ec);
+        if (!ec && fsize > 24ULL * 1024ULL * 1024ULL) {
             continue;
         }
         bool already_queued = false;

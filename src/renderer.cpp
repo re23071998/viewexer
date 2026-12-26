@@ -186,8 +186,11 @@ bool Renderer::init(HWND hwnd, int width, int height) {
 }
 
 void Renderer::shutdown() {
-    active_ocio_ = nullptr;
-    ocio_cache_.clear();
+    {
+        std::lock_guard<std::mutex> lock(ocio_mtx_);
+        active_ocio_ = nullptr;
+        ocio_cache_.clear();
+    }
     image_srv_.Reset();
     image_tex_.Reset();
     hud_srv_.Reset();
@@ -381,37 +384,29 @@ void Renderer::clear_image() {
     image_tex_.Reset();
 }
 
-bool Renderer::set_ocio_shader(const OcioGpuShader& shader) {
-    if (!device_ || !shader.valid()) {
-        active_ocio_ = nullptr;
-        return false;
-    }
+bool Renderer::precompile_ocio_shader(const OcioGpuShader& shader) {
+    if (!device_ || !shader.valid()) return false;
 
-    auto it = ocio_cache_.find(shader.cache_key);
-    if (it != ocio_cache_.end()) {
-        active_ocio_ = &it->second;
-        return true;
+    {
+        std::lock_guard<std::mutex> lock(ocio_mtx_);
+        if (ocio_cache_.find(shader.cache_key) != ocio_cache_.end()) {
+            return true;
+        }
     }
 
     const std::string full_src =
         std::string(kImagePSPrefix) + "\n" + shader.hlsl_code + "\n" + kImagePSBody;
     const D3D_SHADER_MACRO macros[] = {{"VIEWEXER_USE_OCIO", "1"}, {nullptr, nullptr}};
     auto blob = compile_shader(full_src.c_str(), full_src.size(), "ps_5_0", macros);
-    if (!blob) {
-        active_ocio_ = nullptr;
-        return false;
-    }
+    if (!blob) return false;
 
     OcioPipeline pipe;
     if (FAILED(device_->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &pipe.ps))) {
-        active_ocio_ = nullptr;
         return false;
     }
 
-    // Use D3DReflect to find the exact tN / sN slots assigned to OCIO's LUT textures & samplers.
     ComPtr<ID3D11ShaderReflection> refl;
     if (FAILED(D3DReflect(blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&refl)))) {
-        active_ocio_ = nullptr;
         return false;
     }
 
@@ -488,12 +483,41 @@ bool Renderer::set_ocio_shader(const OcioGpuShader& shader) {
         pipe.bindings.push_back(std::move(b));
     }
 
-    auto [inserted, _] = ocio_cache_.emplace(shader.cache_key, std::move(pipe));
-    active_ocio_ = &inserted->second;
+    std::lock_guard<std::mutex> lock(ocio_mtx_);
+    ocio_cache_.emplace(shader.cache_key, std::move(pipe));
     return true;
 }
 
+bool Renderer::activate_cached_ocio_shader(const std::string& cache_key) {
+    if (cache_key.empty()) return false;
+    std::lock_guard<std::mutex> lock(ocio_mtx_);
+    auto it = ocio_cache_.find(cache_key);
+    if (it == ocio_cache_.end()) return false;
+    active_ocio_ = &it->second;
+    return true;
+}
+
+bool Renderer::set_ocio_shader(const OcioGpuShader& shader) {
+    if (!device_ || !shader.valid()) {
+        std::lock_guard<std::mutex> lock(ocio_mtx_);
+        active_ocio_ = nullptr;
+        return false;
+    }
+
+    if (!precompile_ocio_shader(shader)) {
+        std::lock_guard<std::mutex> lock(ocio_mtx_);
+        active_ocio_ = nullptr;
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(ocio_mtx_);
+    auto it = ocio_cache_.find(shader.cache_key);
+    active_ocio_ = (it != ocio_cache_.end()) ? &it->second : nullptr;
+    return active_ocio_ != nullptr;
+}
+
 void Renderer::clear_ocio_shader() {
+    std::lock_guard<std::mutex> lock(ocio_mtx_);
     active_ocio_ = nullptr;
 }
 
@@ -576,10 +600,15 @@ void Renderer::render(const RenderParams& params) {
         ctx_->PSSetShaderResources(0, 1, image_srv_.GetAddressOf());
         ctx_->PSSetSamplers(0, 1, &sampler);
 
-        const bool bind_ocio = params.use_ocio && !params.is_data_layer && active_ocio_ && active_ocio_->ps;
+        const OcioPipeline* ocio_pipe = nullptr;
+        if (params.use_ocio && !params.is_data_layer) {
+            std::lock_guard<std::mutex> lock(ocio_mtx_);
+            ocio_pipe = active_ocio_;
+        }
+        const bool bind_ocio = (ocio_pipe && ocio_pipe->ps);
         if (bind_ocio) {
-            ctx_->PSSetShader(active_ocio_->ps.Get(), nullptr, 0);
-            for (const auto& b : active_ocio_->bindings) {
+            ctx_->PSSetShader(ocio_pipe->ps.Get(), nullptr, 0);
+            for (const auto& b : ocio_pipe->bindings) {
                 if (b.has_tex_slot && b.srv) {
                     ctx_->PSSetShaderResources(b.tex_slot, 1, b.srv.GetAddressOf());
                 }
@@ -595,7 +624,7 @@ void Renderer::render(const RenderParams& params) {
 
         if (bind_ocio) {
             ID3D11ShaderResourceView* null_srv = nullptr;
-            for (const auto& b : active_ocio_->bindings) {
+            for (const auto& b : ocio_pipe->bindings) {
                 if (b.has_tex_slot) {
                     ctx_->PSSetShaderResources(b.tex_slot, 1, &null_srv);
                 }

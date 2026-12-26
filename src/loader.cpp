@@ -3,6 +3,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+#include "png_wuffs.h"
 #include <tiffio.h>
 #include <jpeglib.h>
 #include <webp/decode.h>
@@ -710,16 +711,24 @@ LoadResult load_jxl(const std::filesystem::path& path, const std::vector<uint8_t
     return res;
 }
 
+struct ComScope {
+    bool active = false;
+    explicit ComScope(DWORD flags = COINIT_MULTITHREADED) {
+        active = SUCCEEDED(CoInitializeEx(nullptr, flags));
+    }
+    ~ComScope() {
+        if (active) CoUninitialize();
+    }
+};
+
 LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const char* fmt_label) {
     LoadResult res;
-    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool did_co_init = SUCCEEDED(co_hr);
+    ComScope com(COINIT_MULTITHREADED);
 
     Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC factory unavailable";
         return res;
     }
@@ -728,7 +737,6 @@ LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const
     hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                                             WICDecodeMetadataCacheOnLoad, &decoder);
     if (FAILED(hr)) {
-        if (did_co_init) CoUninitialize();
         res.error = "HEIC/WIC codec not installed or unreadable";
         return res;
     }
@@ -739,7 +747,6 @@ LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const
         FAILED(factory->CreateFormatConverter(&converter)) ||
         FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
                                      WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC frame convert failed";
         return res;
     }
@@ -747,7 +754,6 @@ LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const
     UINT w = 0, h = 0;
     converter->GetSize(&w, &h);
     if (w == 0 || h == 0) {
-        if (did_co_init) CoUninitialize();
         res.error = "Invalid WIC dimensions";
         return res;
     }
@@ -763,7 +769,6 @@ LoadResult load_wic(const std::filesystem::path& path, uint64_t file_size, const
     img.format_name = fmt_label;
     img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
     hr = converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.u8_rgba.size()), img.u8_rgba.data());
-    if (did_co_init) CoUninitialize();
     if (FAILED(hr)) {
         res.error = "WIC CopyPixels failed";
         return res;
@@ -845,16 +850,43 @@ LoadResult load_jpeg_turbo(const std::filesystem::path& path, const std::vector<
     return res;
 }
 
+LoadResult load_png_wuffs(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    LoadResult res;
+    ImageData img;
+    int w = 0, h = 0, bit_depth = 8, channels = 4;
+    bool has_alpha = true;
+    auto alloc_cb = [](void* user, size_t n) -> uint8_t* {
+        auto* vec = static_cast<std::vector<uint8_t>*>(user);
+        vec->resize(n);
+        return vec->data();
+    };
+    if (!decode_png_wuffs(bytes.data(), bytes.size(), alloc_cb, &img.u8_rgba,
+                          &w, &h, &bit_depth, &channels, &has_alpha)) {
+        res.error = "Wuffs PNG decode failed";
+        return res;
+    }
+
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = channels;
+    img.bit_depth = bit_depth;
+    img.has_alpha = has_alpha;
+    img.file_size = bytes.size();
+    img.format_name = "PNG";
+
+    res.image = std::move(img);
+    return res;
+}
+
 LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<uint8_t>& bytes, const char* fmt_label) {
     LoadResult res;
-    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool did_co_init = SUCCEEDED(co_hr);
+    ComScope com(COINIT_MULTITHREADED);
 
     Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC factory unavailable";
         return res;
     }
@@ -863,7 +895,6 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
     hr = factory->CreateStream(&stream);
     if (FAILED(hr) || FAILED(stream->InitializeFromMemory(
                           const_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())))) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC stream init failed";
         return res;
     }
@@ -871,7 +902,6 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
     Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
     hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
     if (FAILED(hr)) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC decode failed";
         return res;
     }
@@ -882,7 +912,6 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
         FAILED(factory->CreateFormatConverter(&converter)) ||
         FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
                                      WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        if (did_co_init) CoUninitialize();
         res.error = "WIC frame convert failed";
         return res;
     }
@@ -890,7 +919,6 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
     UINT w = 0, h = 0;
     converter->GetSize(&w, &h);
     if (w == 0 || h == 0) {
-        if (did_co_init) CoUninitialize();
         res.error = "Invalid WIC dimensions";
         return res;
     }
@@ -926,7 +954,6 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
     img.format_name = fmt_label;
     img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
     hr = converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.u8_rgba.size()), img.u8_rgba.data());
-    if (did_co_init) CoUninitialize();
     if (FAILED(hr)) {
         res.error = "WIC CopyPixels failed";
         return res;
@@ -1611,12 +1638,15 @@ LoadResult load_image_file(const std::filesystem::path& path) {
         // Fallback to stb_image for CMYK / exotic JPEGs.
     }
     if (ext == L".png") {
-        res = load_wic_memory(path, bytes, "PNG");
+        res = load_png_wuffs(path, bytes);
+        if (!res.image) {
+            res = load_wic_memory(path, bytes, "PNG");
+        }
         if (res.image) {
             extract_exif_from_bytes(bytes.data(), bytes.size(), res.image->exif, res.image->dpi_x, res.image->dpi_y);
             return res;
         }
-        // Fallback to stb_image if WIC fails.
+        // Fallback to stb_image if both fail.
     }
 
     if (ext == L".hdr" || stbi_is_hdr_from_memory(bytes.data(), static_cast<int>(bytes.size()))) {
@@ -1685,8 +1715,9 @@ std::optional<ImageData> load_cached_shell_thumbnail(const std::filesystem::path
 
     SIZE sz{max_dim, max_dim};
     HBITMAP hbmp = nullptr;
-    // SIIGBF_INCACHEONLY guarantees ZERO disk writes and instant (<2 ms) lookup.
-    const HRESULT hr = factory->GetImage(sz, SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY, &hbmp);
+    // SIIGBF_INCACHEONLY guarantees ZERO disk writes and instant (<2 ms) lookup;
+    // SIIGBF_BIGGERSIZEOK lets Windows return its sharpest cached bucket (e.g. 1024px) instead of 256px.
+    const HRESULT hr = factory->GetImage(sz, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
     if (FAILED(hr) || !hbmp) {
         return std::nullopt;
     }

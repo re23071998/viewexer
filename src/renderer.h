@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,10 @@ public:
 
     // Compiles (or retrieves from cache) the OCIO HLSL pixel shader & LUT textures.
     bool set_ocio_shader(const OcioGpuShader& shader);
+    // Activates an already-compiled shader by cache key without invoking OCIO codegen.
+    bool activate_cached_ocio_shader(const std::string& cache_key);
+    // Thread-safe background precompilation into the OCIO cache without changing active shader.
+    bool precompile_ocio_shader(const OcioGpuShader& shader);
     void clear_ocio_shader();
     bool has_active_ocio_shader() const { return active_ocio_ != nullptr; }
 
@@ -93,6 +98,7 @@ private:
     int hud_w_ = 0;
     int hud_h_ = 0;
 
+    mutable std::mutex ocio_mtx_;
     std::unordered_map<std::string, OcioPipeline> ocio_cache_;
     const OcioPipeline* active_ocio_ = nullptr;
 

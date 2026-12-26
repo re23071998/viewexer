@@ -8,12 +8,14 @@
 #include "renderer.h"
 #include "window.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace viewexer {
@@ -35,6 +37,7 @@ private:
     void cycle_layer(int delta);
     void step_anim_frame(int delta);
     bool ensure_color_manager();
+    void start_ocio_background_warm();
     void apply_auto_color_routing();
     void rebuild_ocio_shader();
     void toggle_ocio_enabled();
@@ -91,6 +94,10 @@ private:
     bool anim_paused_ = false;
     std::chrono::steady_clock::time_point anim_next_tick_{};
 
+    std::mutex ocio_init_mtx_;
+    std::atomic<bool> ocio_warm_started_{false};
+    std::atomic<bool> shutting_down_{false};
+    std::thread ocio_warm_thread_;
     bool ocio_attempted_init_ = false;
     bool ocio_enabled_ = false;
     std::string ocio_input_space_;

@@ -74,6 +74,7 @@ add_executable(viewexer WIN32
     src/renderer.cpp
     src/image.cpp
     src/loader.cpp
+    src/png_wuffs.c
     src/folder.cpp
     src/color_manager.cpp
     src/preloader.cpp
@@ -87,6 +88,7 @@ target_include_directories(viewexer PRIVATE
     src
     "${SHADER_OUT_DIR}"
     third_party/bui/kit/extern/nanosvg
+    third_party/bui/kit/extern/wuffs
     ${STB_INCLUDE_DIRS}
 )
 
@@ -99,6 +101,7 @@ target_compile_definitions(viewexer PRIVATE
 
 if(MSVC)
     target_compile_options(viewexer PRIVATE /W4 /utf-8 /permissive-)
+    set_source_files_properties(src/png_wuffs.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     target_link_options(viewexer PRIVATE
         /DELAYLOAD:OpenColorIO_2_6.dll
         /DELAYLOAD:OpenEXR-3_5.dll
@@ -144,6 +147,7 @@ add_executable(viewexer_engine_test
     tests/engine_test.cpp
     src/image.cpp
     src/loader.cpp
+    src/png_wuffs.c
     src/color_manager.cpp
     src/preloader.cpp
     third_party/bui/kit/extern/nanosvg/blender_nanosvg.c
@@ -152,6 +156,7 @@ add_executable(viewexer_engine_test
 target_include_directories(viewexer_engine_test PRIVATE
     src
     third_party/bui/kit/extern/nanosvg
+    third_party/bui/kit/extern/wuffs
     ${STB_INCLUDE_DIRS}
 )
 target_compile_definitions(viewexer_engine_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)

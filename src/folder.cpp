@@ -753,13 +753,24 @@ void FolderNavigator::open_file(const std::filesystem::path& target_file, bool p
     for (size_t i = 0; i < files_.size(); ++i) {
         if (_wcsicmp(files_[i].filename().c_str(), target_name.c_str()) == 0) {
             index_ = i;
-            return;
+            break;
         }
     }
 
     if (files_.empty() && std::filesystem::exists(target_file, ec)) {
         files_.push_back(target_file);
         index_ = 0;
+    }
+
+    has_ocio_files_ = false;
+    for (const auto& f : files_) {
+        std::wstring ext = f.extension().wstring();
+        for (wchar_t& c : ext) c = static_cast<wchar_t>(std::towlower(c));
+        if (ext == L".exr" || ext == L".tx" || ext == L".hdr" ||
+            ext == L".tif" || ext == L".tiff" || ext == L".dds") {
+            has_ocio_files_ = true;
+            break;
+        }
     }
 }
 
