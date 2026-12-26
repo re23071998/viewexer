@@ -94,6 +94,7 @@ add_executable(viewexer WIN32
     src/renderer.cpp
     src/image.cpp
     src/loader.cpp
+    src/re_tex.cpp
     src/png_wuffs.c
     src/folder.cpp
     src/color_manager.cpp
@@ -190,6 +191,7 @@ add_executable(viewexer_engine_test
     tests/engine_test.cpp
     src/image.cpp
     src/loader.cpp
+    src/re_tex.cpp
     src/png_wuffs.c
     src/color_manager.cpp
     src/preloader.cpp
@@ -235,5 +237,16 @@ if(VIEWEXER_HAS_IMAGE_PNG)
     target_link_libraries(viewexer_engine_test PRIVATE "${IMAGE_PNG_LIB}")
     add_custom_command(TARGET viewexer_engine_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${IMAGE_PNG_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/viewexer_png.dll"
+    )
+endif()
+
+# --- GDeflate runtime DLL for RE Engine MHWilds/RE9 compressed .tex files ---
+set(GDEFLATE_DLL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gdeflate/libGDeflate.dll")
+if(EXISTS "${GDEFLATE_DLL}")
+    add_custom_command(TARGET viewexer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GDEFLATE_DLL}" "$<TARGET_FILE_DIR:viewexer>/libGDeflate.dll"
+    )
+    add_custom_command(TARGET viewexer_engine_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GDEFLATE_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/libGDeflate.dll"
     )
 endif()

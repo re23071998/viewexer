@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "re_tex.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -1830,6 +1831,10 @@ bool is_supported_image_extension(std::wstring_view ext) {
            lower == L".ppm" || lower == L".pgm" || lower == L".pnm";
 }
 
+bool is_supported_image_path(const std::filesystem::path& path) {
+    return is_supported_image_extension(path.extension().wstring()) || is_re_tex_path(path);
+}
+
 LoadResult load_image_file(const std::filesystem::path& path, int max_dim) {
     LoadResult res;
     std::error_code ec;
@@ -1884,6 +1889,9 @@ LoadResult load_image_file(const std::filesystem::path& path, int max_dim) {
     }
     if (ext == L".dds") {
         return load_dds(path, file_size);
+    }
+    if (is_re_tex_path(path)) {
+        return load_re_tex(path, file_size);
     }
     if (ext == L".heic" || ext == L".heif") {
         res = load_wic(path, file_size, "HEIC");

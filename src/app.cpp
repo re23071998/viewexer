@@ -1,5 +1,6 @@
 #include "app.h"
 #include "loader.h"
+#include "re_tex.h"
 
 #include <commdlg.h>
 #include <shobjidl.h>
@@ -38,6 +39,7 @@ const char* alpha_bg_name(AlphaBgMode m) {
 }
 
 bool is_vfx_or_game_texture_path(const std::filesystem::path& path) {
+    if (is_re_tex_path(path)) return true;
     std::wstring ext = path.extension().wstring();
     for (wchar_t& c : ext) c = static_cast<wchar_t>(std::towlower(c));
     return ext == L".exr" || ext == L".tx" || ext == L".dds" ||
@@ -250,7 +252,8 @@ void App::open_file_dialog() {
             dlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
         }
         static constexpr COMDLG_FILTERSPEC kFilters[] = {
-            {L"Images & Textures", L"*.exr;*.tx;*.dds;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd"},
+            {L"Images & Textures", L"*.exr;*.tx;*.dds;*.tex;*.tex.*;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd"},
+            {L"RE Engine Textures (*.tex;*.tex.*)", L"*.tex;*.tex.*"},
             {L"OpenEXR / TX (*.exr;*.tx)", L"*.exr;*.tx"},
             {L"All Files", L"*.*"},
         };
@@ -285,7 +288,8 @@ void App::open_file_dialog() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = window_.hwnd();
     ofn.lpstrFilter =
-        L"Images & Textures\0*.exr;*.tx;*.dds;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd\0"
+        L"Images & Textures\0*.exr;*.tx;*.dds;*.tex;*.tex.*;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd\0"
+        L"RE Engine Textures (*.tex;*.tex.*)\0*.tex;*.tex.*\0"
         L"OpenEXR / TX (*.exr;*.tx)\0*.exr;*.tx\0"
         L"All Files\0*.*\0";
     ofn.lpstrFile = buf;

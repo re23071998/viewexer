@@ -10,6 +10,7 @@
 namespace viewexer {
 
 bool is_supported_image_extension(std::wstring_view ext);
+bool is_supported_image_path(const std::filesystem::path& path);
 
 struct LoadResult {
     std::optional<ImageData> image;

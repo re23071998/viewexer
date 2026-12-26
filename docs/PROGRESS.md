@@ -135,3 +135,6 @@
 - **Opaque RGB Default for VFX & Game Textures (`src/shaders/image_ps.hlsl`, `src/renderer.*`, `src/app.*`)**:
   - Added an `ignore_alpha` shader flag (`flags & 4`) enabled automatically for VFX and game texture formats (`.exr`, `.tx`, `.dds`, `.hdr`, `.tga`) so packed roughness/metallic/AO/mask data in the alpha channel is not composited as transparency in RGB view, while keeping Alpha channel inspection (`A`) intact.
   - Updated `P` to cycle `Ignored (Opaque RGB)` → `Straight` → `Premultiplied` for on-the-fly override on any image.
+- **RE Engine `.tex` / `.tex.*` Texture Support (`src/re_tex.*`, `src/loader.*`, `src/folder.cpp`, `src/app.cpp`, `CMakeLists.txt`)**:
+  - Added native RE Engine `TEX\0` decoder supporting Legacy (RE7, RE2, DMC5, RE3), Modern (MHRise, RE8, RE2/3/7 RT, RE4/SF6, DD2, DRDR, ONI2), and GDeflate-compressed (MHWilds, RE9, Pragmata/MHST3 via dynamically loaded `libGDeflate.dll`, with uncompressed fallback heuristic) textures across DXGI BC1–BC7, RGBA8/BGRA8, sRGB, typeless, and HDR float/BC6H formats.
+  - Added compound extension detection (`*.tex`, `*.tex.<version>`, `*.tex.<version>.<platform/locale>`) across folder navigation, file open dialogs, and opaque RGB alpha defaults.

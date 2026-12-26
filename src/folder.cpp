@@ -1,5 +1,6 @@
 #include "folder.h"
 #include "loader.h"
+#include "re_tex.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -523,7 +524,7 @@ bool try_fileshelf_order(const std::filesystem::path& dir,
         }
 
         std::filesystem::path full = dir / fname;
-        if (!is_supported_image_extension(full.extension().wstring())) continue;
+        if (!is_supported_image_path(full)) continue;
 
         DirFileInfo info{};
         info.path = std::move(full);
@@ -690,7 +691,7 @@ bool try_windows_explorer_order(const std::filesystem::path& dir,
             std::filesystem::path p(full_path);
             CoTaskMemFree(full_path);
 
-            if (!is_supported_image_extension(p.extension().wstring())) continue;
+            if (!is_supported_image_path(p)) continue;
             if (_wcsicmp(p.filename().c_str(), target_name.c_str()) == 0) {
                 found_target = true;
             }
@@ -740,7 +741,7 @@ void FolderNavigator::open_file(const std::filesystem::path& target_file, bool p
                 continue;
             }
             const auto& p = entry.path();
-            if (is_supported_image_extension(p.extension().wstring())) {
+            if (is_supported_image_path(p)) {
                 files_.push_back(p);
             }
         }
@@ -767,7 +768,7 @@ void FolderNavigator::open_file(const std::filesystem::path& target_file, bool p
         std::wstring ext = f.extension().wstring();
         for (wchar_t& c : ext) c = static_cast<wchar_t>(std::towlower(c));
         if (ext == L".exr" || ext == L".tx" || ext == L".hdr" ||
-            ext == L".tif" || ext == L".tiff" || ext == L".dds") {
+            ext == L".tif" || ext == L".tiff" || ext == L".dds" || is_re_tex_path(f)) {
             has_ocio_files_ = true;
             break;
         }
