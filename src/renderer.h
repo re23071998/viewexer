@@ -25,7 +25,7 @@ struct RenderParams {
     float zoom = 1.0f;
     float exposure = 0.0f;
     ChannelMode channel = ChannelMode::RGB;
-    AlphaBgMode alpha_bg = AlphaBgMode::Checkerboard;
+    AlphaBgMode alpha_bg = AlphaBgMode::Black;
     bool premultiplied_alpha = false;
     bool is_float_image = false;
     bool is_data_layer = false;

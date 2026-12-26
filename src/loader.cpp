@@ -13,8 +13,12 @@
 #include <jxl/decode.h>
 #include <jxl/decode_cxx.h>
 #include <jxl/thread_parallel_runner_cxx.h>
+#ifdef VIEWEXER_HAS_RESVG
+#include <resvg.h>
+#else
 #include <nanosvg.h>
 #include <nanosvgrast.h>
+#endif
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -1068,6 +1072,90 @@ LoadResult load_wic_memory(const std::filesystem::path& path, const std::vector<
 
 LoadResult load_svg(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     LoadResult res;
+#ifdef VIEWEXER_HAS_RESVG
+    // Check if the SVG contains text elements; only scan system fonts if needed.
+    const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const bool has_text = (sv.find("<text") != std::string_view::npos ||
+                           sv.find("<tspan") != std::string_view::npos);
+
+    resvg_options* opt = resvg_options_create();
+    if (!opt) {
+        res.error = "resvg_options_create failed";
+        return res;
+    }
+    resvg_options_set_dpi(opt, 96.0f);
+    if (path.has_parent_path()) {
+        const std::string dir_utf8 = path_to_utf8(path.parent_path());
+        if (!dir_utf8.empty()) {
+            resvg_options_set_resources_dir(opt, dir_utf8.c_str());
+        }
+    }
+    if (has_text) {
+        resvg_options_load_system_fonts(opt);
+    }
+
+    resvg_render_tree* tree = nullptr;
+    const int32_t err = resvg_parse_tree_from_data(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size(), opt, &tree);
+    resvg_options_destroy(opt);
+
+    if (err != RESVG_OK || !tree) {
+        if (tree) resvg_tree_destroy(tree);
+        res.error = "Invalid or unsupported SVG";
+        return res;
+    }
+
+    const resvg_size sz = resvg_get_image_size(tree);
+    if (sz.width <= 0.0f || sz.height <= 0.0f) {
+        resvg_tree_destroy(tree);
+        res.error = "Invalid SVG dimensions";
+        return res;
+    }
+
+    // Rasterize small icons crisply (min longest edge 1024px) while capping huge viewBoxes at 4096px.
+    const float max_dim = std::max(sz.width, sz.height);
+    float scale = 1.0f;
+    if (max_dim < 1024.0f) {
+        scale = 1024.0f / max_dim;
+    } else if (max_dim > 4096.0f) {
+        scale = 4096.0f / max_dim;
+    }
+
+    const int w = std::max(1, static_cast<int>(std::round(sz.width * scale)));
+    const int h = std::max(1, static_cast<int>(std::round(sz.height * scale)));
+
+    ImageData img;
+    img.path = path;
+    img.width = w;
+    img.height = h;
+    img.source_channels = 4;
+    img.bit_depth = 8;
+    img.has_alpha = true;
+    img.file_size = bytes.size();
+    img.format_name = "SVG";
+    img.u8_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+
+    const resvg_transform xform{scale, 0.0f, 0.0f, scale, 0.0f, 0.0f};
+    resvg_render(tree, xform, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                 reinterpret_cast<char*>(img.u8_rgba.data()));
+    resvg_tree_destroy(tree);
+
+    // resvg outputs premultiplied RGBA8; convert to straight RGBA8 for our default shader pipeline.
+    uint8_t* p = img.u8_rgba.data();
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < total; ++i, p += 4) {
+        const uint8_t a = p[3];
+        if (a > 0 && a < 255) {
+            const uint32_t half = a / 2;
+            p[0] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(p[0]) * 255u + half) / a));
+            p[1] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(p[1]) * 255u + half) / a));
+            p[2] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(p[2]) * 255u + half) / a));
+        }
+    }
+
+    res.image = std::move(img);
+    return res;
+#else
     std::string xml(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     NSVGimage* svg = nsvgParse(xml.data(), "px", 96.0f);
     if (!svg || svg->width <= 0.0f || svg->height <= 0.0f) {
@@ -1112,6 +1200,7 @@ LoadResult load_svg(const std::filesystem::path& path, const std::vector<uint8_t
 
     res.image = std::move(img);
     return res;
+#endif
 }
 
 LoadResult load_tiff(const std::filesystem::path& path, uint64_t file_size) {

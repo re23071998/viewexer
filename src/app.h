@@ -117,7 +117,7 @@ private:
 
     float exposure_ = 0.0f;
     ChannelMode channel_ = ChannelMode::RGB;
-    AlphaBgMode alpha_bg_ = AlphaBgMode::Checkerboard;
+    AlphaBgMode alpha_bg_ = AlphaBgMode::Black;
     bool premult_alpha_ = false;
 
     bool show_stats_ = false;

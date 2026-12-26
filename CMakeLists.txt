@@ -47,6 +47,16 @@ find_library(JXL_LIB NAMES jxl REQUIRED)
 find_library(JXL_THREADS_LIB NAMES jxl_threads REQUIRED)
 find_path(STB_INCLUDE_DIRS "stb_image.h" REQUIRED)
 
+# --- resvg C-API (full SVG 1.1/2.0: clipPath, filter, mask, text, gradients) ---
+set(RESVG_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/resvg/crates/c-api")
+set(RESVG_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/resvg/target/release/resvg.dll.lib")
+set(RESVG_DLL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/resvg/target/release/resvg.dll")
+if(EXISTS "${RESVG_LIB}" AND EXISTS "${RESVG_DLL}")
+    set(VIEWEXER_HAS_RESVG TRUE)
+else()
+    set(VIEWEXER_HAS_RESVG FALSE)
+endif()
+
 # --- Precompile base HLSL shaders with fxc (avoids loading d3dcompiler_47.dll at startup) ---
 find_program(FXC_EXE fxc REQUIRED)
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
@@ -142,6 +152,18 @@ target_link_libraries(viewexer PRIVATE
     windowscodecs
 )
 
+if(VIEWEXER_HAS_RESVG)
+    target_include_directories(viewexer PRIVATE "${RESVG_INCLUDE_DIR}")
+    target_compile_definitions(viewexer PRIVATE VIEWEXER_HAS_RESVG=1)
+    target_link_libraries(viewexer PRIVATE "${RESVG_LIB}")
+    if(MSVC)
+        target_link_options(viewexer PRIVATE /DELAYLOAD:resvg.dll)
+    endif()
+    add_custom_command(TARGET viewexer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer>/resvg.dll"
+    )
+endif()
+
 # --- Engine verification test (EXR multi-layer + OCIO HLSL + Preloader) ---
 add_executable(viewexer_engine_test
     tests/engine_test.cpp
@@ -178,3 +200,11 @@ target_link_libraries(viewexer_engine_test PRIVATE
     ole32
     windowscodecs
 )
+if(VIEWEXER_HAS_RESVG)
+    target_include_directories(viewexer_engine_test PRIVATE "${RESVG_INCLUDE_DIR}")
+    target_compile_definitions(viewexer_engine_test PRIVATE VIEWEXER_HAS_RESVG=1)
+    target_link_libraries(viewexer_engine_test PRIVATE "${RESVG_LIB}")
+    add_custom_command(TARGET viewexer_engine_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/resvg.dll"
+    )
+endif()

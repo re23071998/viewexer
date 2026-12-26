@@ -120,3 +120,8 @@
   - Verified Task Manager `WorkingSetPrivate` benchmarks:
     - `D:\Desktop` (5 × 3840×2160 16-bit PNGs, stepping through all 5 in Fit mode): **68.0–85.7 MB steady / 85.7 MB peak** (down from **173.8 MB steady / 205.4 MB peak** in `e51c0f4`, and well below Windows Photos' **~128 MB**), upgrading smoothly to full 4K on `1` (100% zoom, `117.3 MB`).
     - `8k\XYZ_albedo_lin_srgb.1001.png` (8192×8192 PNG): **63.0 MB steady / 69.2 MB peak** (down from **1.2 GB** originally and **~170 MB** in Windows Photos).
+- **Full SVG 1.1/2.0 Rendering via Delay-Loaded `resvg` (`CMakeLists.txt`, `src/loader.cpp`, `.gitignore`)**:
+  - Replaced `nanosvg` with `linebender/resvg` C-API (`resvg.dll` v0.51.0, `/DELAYLOAD:resvg.dll`), adding full support for `<clipPath>`, `<mask>`, `<filter>` (`feGaussianBlur`, `feOffset`, `feComponentTransfer`, `feMerge`), gradients with `stop-opacity`, and lazy system font loading for `<text>`/`<tspan>`.
+  - Unpremultiplied `resvg_render` output to straight `RGBA8` for clean anti-aliased edges and drop shadows against the checkerboard/solid alpha backdrop.
+  - Verified on `D:\Desktop\test.svg` (clipped lens zoom + drop shadows render cleanly) and confirmed `resvg.dll` is **not** loaded when opening non-SVG images.
+  - Defaulted transparency backdrop to the solid canvas background (no checkerboard) for all transparent formats (SVG, PNG, WebP, EXR, etc.); press `T` anytime to cycle to MidGray, White, or Checkerboard.
