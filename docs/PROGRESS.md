@@ -135,3 +135,5 @@
 - **Opaque RGB Default for VFX & Game Textures (`src/shaders/image_ps.hlsl`, `src/renderer.*`, `src/app.*`)**:
   - Added an `ignore_alpha` shader flag (`flags & 4`) enabled automatically for VFX and game texture formats (`.exr`, `.tx`, `.dds`, `.hdr`, `.tga`) so packed roughness/metallic/AO/mask data in the alpha channel is not composited as transparency in RGB view, while keeping Alpha channel inspection (`A`) intact.
   - Updated `P` to cycle `Ignored (Opaque RGB)` → `Straight` → `Premultiplied` for on-the-fly override on any image.
+- **Per-User Windows File Association (`src/file_assoc.h`, `src/file_assoc.cpp`, `src/main.cpp`, `CMakeLists.txt`)**:
+  - Added `--register`, `--unregister`, `--default-apps`, and `--silent` CLI flags registering `viewexer` per-user in `HKCU\Software\Classes` (`viewexer.image`, `Applications\viewexer.exe`, `<ext>\OpenWithProgids`) and `HKCU\Software\RegisteredApplications` (`Software\viewexer\Capabilities\FileAssociations`) for all 24 supported formats without requiring admin elevation.
