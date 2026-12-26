@@ -100,6 +100,7 @@ add_executable(viewexer WIN32
     src/color_manager.cpp
     src/preloader.cpp
     src/hud.cpp
+    src/viewexer.rc
     "${SHADER_OUT_DIR}/quad_vs_bc.h"
     "${SHADER_OUT_DIR}/image_ps_bc.h"
     "${SHADER_OUT_DIR}/hud_ps_bc.h"
