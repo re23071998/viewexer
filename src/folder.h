@@ -7,7 +7,7 @@ namespace viewexer {
 
 class FolderNavigator {
 public:
-    void open_file(const std::filesystem::path& target_file);
+    void open_file(const std::filesystem::path& target_file, bool prefer_fileshelf = false);
 
     bool empty() const { return files_.empty(); }
     size_t count() const { return files_.size(); }

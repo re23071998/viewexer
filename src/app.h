@@ -23,7 +23,7 @@ public:
     int run();
 
 private:
-    bool open_path(const std::filesystem::path& path, bool autofit);
+    bool open_path(const std::filesystem::path& path, bool autofit, bool prefer_fileshelf = false);
     void open_file_dialog();
     void load_current_folder_image(bool autofit);
     void schedule_adjacent_prefetch();

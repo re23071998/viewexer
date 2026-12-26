@@ -2,6 +2,9 @@
 #include "loader.h"
 
 #include <commdlg.h>
+#include <shobjidl.h>
+#include <tlhelp32.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +36,70 @@ const char* alpha_bg_name(AlphaBgMode m) {
     return "Checkerboard";
 }
 
+bool is_fileshelf_exe_name(const wchar_t* name) {
+    if (!name || !*name) return false;
+    return _wcsicmp(name, L"fileshelf.exe") == 0 ||
+           _wcsicmp(name, L"file-explorer-re.exe") == 0;
+}
+
+bool is_process_fileshelf(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    wchar_t path_buf[MAX_PATH * 2]{};
+    DWORD len = _countof(path_buf);
+    bool match = false;
+    if (QueryFullProcessImageNameW(proc, 0, path_buf, &len) && len > 0) {
+        const wchar_t* fname = wcsrchr(path_buf, L'\\');
+        match = is_fileshelf_exe_name(fname ? (fname + 1) : path_buf);
+    }
+    CloseHandle(proc);
+    return match;
+}
+
+bool is_launched_from_fileshelf() {
+    const DWORD self_pid = GetCurrentProcessId();
+    DWORD parent_pid = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == self_pid) {
+                parent_pid = pe.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    if (parent_pid != 0) {
+        if (is_process_fileshelf(parent_pid)) {
+            CloseHandle(snap);
+            return true;
+        }
+        // Fallback: check szExeFile in snapshot in case OpenProcess was denied.
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == parent_pid) {
+                    const bool match = is_fileshelf_exe_name(pe.szExeFile);
+                    CloseHandle(snap);
+                    return match;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+    }
+    CloseHandle(snap);
+    return false;
+}
+
+bool is_foreground_fileshelf() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return is_process_fileshelf(pid);
+}
+
 } // namespace
 
 bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& initial_file) {
@@ -45,7 +112,9 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     wcb.on_lbutton_dblclk = [this](int x, int y) { on_lbutton_dblclk(x, y); };
     wcb.on_mouse_wheel = [this](int x, int y, int delta, int mods) { on_mouse_wheel(x, y, delta, mods); };
     wcb.on_key_down = [this](UINT vk, int mods) { on_key_down(vk, mods); };
-    wcb.on_file_drop = [this](const std::filesystem::path& p) { open_path(p, true); };
+    wcb.on_file_drop = [this](const std::filesystem::path& p) {
+        open_path(p, true, is_foreground_fileshelf());
+    };
     wcb.on_paint = [this]() { render_frame(); };
     wcb.is_point_on_hud = [this](int x, int y) {
         return hud_.is_pointer_over_hud(x, y, window_.width(), window_.height());
@@ -86,7 +155,7 @@ bool App::init(HINSTANCE instance, const std::optional<std::filesystem::path>& i
     follow_image_size_ = window_.load_bool_setting(L"FollowImageSize", false);
 
     if (initial_file && !initial_file->empty()) {
-        open_path(*initial_file, true);
+        open_path(*initial_file, true, is_launched_from_fileshelf());
     }
 
     window_.show();
@@ -139,8 +208,8 @@ int App::run() {
     }
 }
 
-bool App::open_path(const std::filesystem::path& path, bool autofit) {
-    folder_.open_file(path);
+bool App::open_path(const std::filesystem::path& path, bool autofit, bool prefer_fileshelf) {
+    folder_.open_file(path, prefer_fileshelf);
     if (folder_.empty()) {
         show_toast("Unsupported or unreadable file");
         return false;
@@ -150,6 +219,47 @@ bool App::open_path(const std::filesystem::path& path, bool autofit) {
 }
 
 void App::open_file_dialog() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> dlg;
+    // Uses COM CLSID_FileOpenDialog so fileshelf_dialog.dll intercepts it first when registered,
+    // falling back seamlessly to Windows' native file dialog otherwise.
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        static constexpr COMDLG_FILTERSPEC kFilters[] = {
+            {L"Images & Textures", L"*.exr;*.tx;*.dds;*.avif;*.jxl;*.heic;*.heif;*.svg;*.png;*.jpg;*.jpeg;*.webp;*.tga;*.tif;*.tiff;*.bmp;*.gif;*.hdr;*.psd"},
+            {L"OpenEXR / TX (*.exr;*.tx)", L"*.exr;*.tx"},
+            {L"All Files", L"*.*"},
+        };
+        dlg->SetFileTypes(static_cast<UINT>(_countof(kFilters)), kFilters);
+        dlg->SetFileTypeIndex(1);
+        if (image_ && !image_->path.empty()) {
+            const auto dir = image_->path.parent_path();
+            ComPtr<IShellItem> folder_item;
+            if (!dir.empty() && SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&folder_item))) && folder_item) {
+                dlg->SetDefaultFolder(folder_item.Get());
+            }
+        }
+        const HRESULT hr = dlg->Show(window_.hwnd());
+        if (SUCCEEDED(hr)) {
+            ComPtr<IShellItem> item;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR psz_path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz_path)) && psz_path) {
+                    const std::filesystem::path chosen(psz_path);
+                    CoTaskMemFree(psz_path);
+                    const bool from_fileshelf = (GetModuleHandleW(L"fileshelf_dialog.dll") != nullptr);
+                    open_path(chosen, true, from_fileshelf);
+                }
+            }
+        }
+        return;
+    }
+
+    // Last-resort fallback if COM IFileOpenDialog creation failed.
     wchar_t buf[MAX_PATH * 4]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -162,7 +272,7 @@ void App::open_file_dialog() {
     ofn.nMaxFile = _countof(buf);
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
-        open_path(std::filesystem::path(buf), true);
+        open_path(std::filesystem::path(buf), true, false);
     }
 }
 

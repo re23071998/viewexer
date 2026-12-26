@@ -130,6 +130,8 @@ target_link_libraries(viewexer PRIVATE
     shlwapi
     shell32
     ole32
+    oleaut32
+    uuid
     comdlg32
     windowscodecs
 )
