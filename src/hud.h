@@ -1,14 +1,14 @@
 #pragma once
 
+#include "hud_canvas.h"
 #include "image.h"
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
-
-struct BuiRaster;
 
 namespace viewexer {
 
@@ -199,9 +199,10 @@ private:
     void draw_tooltip(int win_w, int win_h, const HudViewState& state);
 
     HudCallbacks cb_;
-    BuiRaster* raster_ = nullptr;
-    BuiRaster* strip_raster_ = nullptr;
-    BuiRaster* full_raster_ = nullptr;
+    HudGraphicsContext gfx_;
+    HudCanvas* raster_ = nullptr;
+    std::unique_ptr<HudCanvas> strip_canvas_;
+    std::unique_ptr<HudCanvas> full_canvas_;
     std::vector<HudLayer> layers_;
 
     int width_ = 0;

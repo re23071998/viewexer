@@ -56,7 +56,7 @@ viewexer.exe --unregister     Remove all per-user registry entries
 
 ### Rendering
 
-- Win32 + Direct3D 11 with no third-party windowing framework.
+- Win32 + Direct3D 11 for image rendering and Direct2D + DirectWrite + WIC for the HUD, with no third-party UI or windowing framework.
 - Base shaders are precompiled with `fxc`; `d3dcompiler_47.dll` loads only for OCIO shaders.
 - Heavy format libraries are delay-loaded.
 - Single-channel EXR/TIFF layers upload as `R16_FLOAT` / `R32_FLOAT`; half-float RGBA EXRs upload without promotion to float32.
@@ -80,7 +80,8 @@ viewexer/
     ├── app.{h,cpp}          # Application controller, zoom/pan, async decode, OCIO routing, full-res upgrade
     ├── window.{h,cpp}       # Borderless Win32 window with DWM frame animations and state persistence
     ├── renderer.{h,cpp}     # Direct3D 11 renderer, OCIO HLSL shader/LUT cache, multi-quad HUD compositor
-    ├── hud.{h,cpp}          # BUI strip-based HUD overlay (bottom bar, side pills, Details, Histogram, OCIO)
+    ├── hud.{h,cpp}          # Strip-based HUD overlay (bottom bar, side pills, Details, Histogram, OCIO)
+    ├── hud_canvas.{h,cpp}   # Native Direct2D + DirectWrite + WIC 2D rasterizer and text backend
     ├── loader.{h,cpp}       # Multi-format decoder dispatch (EXR, TX, DDS, TIFF, PNG/APNG, JPEG, SVG, AVIF, JXL, WebP, GIF, HEIC, HDR, TGA, PSD)
     ├── color_manager.{h,cpp}# OpenColorIO config discovery, auto-routing, and HLSL + LUT generation
     ├── preloader.{h,cpp}    # Single-worker async decode queue with generation cancellation & directional prefetch
@@ -130,8 +131,7 @@ Requires 64-bit Windows 10/11, Visual Studio 2022 Build Tools (C++ desktop workl
 git clone https://github.com/re23071998/viewexer.git
 cd viewexer
 
-# External dependencies (gitignored)
-git clone --depth 1 https://github.com/ppmpreetham/BUI.git third_party/bui
+# External dependency (gitignored)
 git clone --depth 1 https://github.com/linebender/resvg.git third_party/resvg
 
 # Rust DLLs
@@ -152,7 +152,6 @@ GDeflate-compressed `.tex` files (MHWilds, RE9, Pragmata/MHST3) require `libGDef
 ## Credits
 
 - [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr), [Imath](https://github.com/AcademySoftwareFoundation/Imath), [OpenColorIO](https://github.com/AcademySoftwareFoundation/OpenColorIO) (`BSD-3-Clause`)
-- [BUI](https://github.com/ppmpreetham/BUI) (`GPL-3.0-or-later`)
 - [image-png](https://github.com/image-rs/image-png), [fdeflate](https://github.com/image-rs/fdeflate), [resvg](https://github.com/linebender/resvg) (`MIT` / `Apache-2.0`)
 - [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo), [libwebp](https://chromium.googlesource.com/webm/libwebp), [libavif](https://github.com/AOMediaCodec/libavif) (`dav1d`), [libjxl](https://github.com/libjxl/libjxl), [libtiff](https://gitlab.com/libtiff/libtiff), [stb](https://github.com/nothings/stb)
 - [DirectXTex](https://github.com/microsoft/DirectXTex), [DirectStorage / GDeflate](https://github.com/microsoft/DirectStorage) (`MIT`)
