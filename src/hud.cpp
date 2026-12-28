@@ -1,7 +1,5 @@
 #include "hud.h"
 
-#include <GPU_raster.h>
-
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -63,15 +61,14 @@ std::string format_bit_depth(int bit_depth, bool is_float) {
     return buf;
 }
 
-std::string fit_text_ellipsis(const std::string& text, float font_sz, int font_flags, float max_w, bool from_left) {
+std::string fit_text_ellipsis(const HudGraphicsContext& gfx, const std::string& text,
+                              float font_sz, int font_flags, float max_w, bool from_left) {
     if (text.empty() || max_w <= 12.0f) return {};
-    float w = 0.0f;
-    BUI_text_measure(nullptr, font_flags, font_sz, text.c_str(), static_cast<int>(text.size()), &w);
+    const float w = gfx.measure_text(font_flags, font_sz, text.c_str(), static_cast<int>(text.size()));
     if (w <= max_w) return text;
 
     static constexpr const char* kEllipsis = "...";
-    float ell_w = 0.0f;
-    BUI_text_measure(nullptr, font_flags, font_sz, kEllipsis, 3, &ell_w);
+    const float ell_w = gfx.measure_text(font_flags, font_sz, kEllipsis, 3);
     const float budget = max_w - ell_w;
     if (budget <= 0.0f) return kEllipsis;
 
@@ -80,8 +77,7 @@ std::string fit_text_ellipsis(const std::string& text, float font_sz, int font_f
         while (end > 0) {
             --end;
             while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
-            float cw = 0.0f;
-            BUI_text_measure(nullptr, font_flags, font_sz, text.c_str(), static_cast<int>(end), &cw);
+            const float cw = gfx.measure_text(font_flags, font_sz, text.c_str(), static_cast<int>(end));
             if (cw <= budget) {
                 return text.substr(0, end) + kEllipsis;
             }
@@ -93,8 +89,7 @@ std::string fit_text_ellipsis(const std::string& text, float font_sz, int font_f
             ++start;
             while (start < text.size() && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) ++start;
             const int rem = static_cast<int>(text.size() - start);
-            float cw = 0.0f;
-            BUI_text_measure(nullptr, font_flags, font_sz, text.c_str() + start, rem, &cw);
+            const float cw = gfx.measure_text(font_flags, font_sz, text.c_str() + start, rem);
             if (cw <= budget) {
                 return std::string(kEllipsis) + text.substr(start);
             }
@@ -103,57 +98,12 @@ std::string fit_text_ellipsis(const std::string& text, float font_sz, int font_f
     }
 }
 
-void draw_centered_text(BuiRaster* raster, float rx, float ry, float rw, float rh,
+void draw_centered_text(HudCanvas* raster, float rx, float ry, float rw, float rh,
                         const char* text, int len, int font_flags, float font_sz,
                         const float col[4], float x_offset = 0.0f) {
-    float tw = 0.0f;
-    const BuiTextRun* run = BUI_text_prepare(nullptr, font_flags, font_sz, text, len, &tw);
-    if (!run) return;
-    float cap_w = 0.0f;
-    const BuiTextRun* cap_run = BUI_text_prepare(nullptr, font_flags, font_sz, "H", 1, &cap_w);
-    const BuiTextRun* ref_run = cap_run ? cap_run : run;
-    int mw = 0, mh = 0, ox = 0, ascent = 0;
-    const uint8_t* mask = BUI_text_run_mask(ref_run, &mw, &mh, &ox, &ascent);
-    float ty = ry + rh * 0.5f + 4.0f;
-    if (mask && mw > 0 && mh > 0) {
-        int ink_top = mh, ink_bot = -1;
-        for (int y = 0; y < mh; ++y) {
-            const uint8_t* row = mask + y * mw;
-            for (int x = 0; x < mw; ++x) {
-                if (row[x] > 16) {
-                    if (y < ink_top) ink_top = y;
-                    if (y > ink_bot) ink_bot = y;
-                    break;
-                }
-            }
-        }
-        if (ink_bot >= ink_top) {
-            const float ink_h = static_cast<float>(ink_bot - ink_top + 1);
-            const float target_top = std::floor(ry + (rh - ink_h) * 0.5f + 0.5f);
-            ty = target_top - static_cast<float>(ink_top) + static_cast<float>(ascent);
-        }
+    if (raster) {
+        raster->draw_centered_text(rx, ry, rw, rh, text, len, font_flags, font_sz, col, x_offset);
     }
-    float tx = rx + (rw - tw) * 0.5f + x_offset;
-    int rmw = 0, rmh = 0, rox = 0, rascent = 0;
-    const uint8_t* rmask = BUI_text_run_mask(run, &rmw, &rmh, &rox, &rascent);
-    if (rmask && rmw > 0 && rmh > 0) {
-        int ink_left = rmw, ink_right = -1;
-        for (int y = 0; y < rmh; ++y) {
-            const uint8_t* row = rmask + y * rmw;
-            for (int x = 0; x < rmw; ++x) {
-                if (row[x] > 16) {
-                    if (x < ink_left) ink_left = x;
-                    if (x > ink_right) ink_right = x;
-                }
-            }
-        }
-        if (ink_right >= ink_left) {
-            const float ink_w = static_cast<float>(ink_right - ink_left + 1);
-            const float target_left = std::floor(rx + (rw - ink_w) * 0.5f);
-            tx = target_left - static_cast<float>(ink_left) + static_cast<float>(rox) + x_offset;
-        }
-    }
-    BUI_raster_text_run(raster, tx, ty, run, col);
 }
 
 } // namespace
@@ -164,6 +114,7 @@ HudOverlay::~HudOverlay() {
 
 bool HudOverlay::init(HudCallbacks cb) {
     cb_ = std::move(cb);
+    if (!gfx_.init()) return false;
     const UINT dbl_ms = GetDoubleClickTime();
     tooltip_delay_ms_ = std::max<int>(600, static_cast<int>(dbl_ms));
     return true;
@@ -171,22 +122,14 @@ bool HudOverlay::init(HudCallbacks cb) {
 
 void HudOverlay::shutdown() {
     raster_ = nullptr;
-    if (strip_raster_) {
-        BUI_raster_free(strip_raster_);
-        strip_raster_ = nullptr;
-    }
-    if (full_raster_) {
-        BUI_raster_free(full_raster_);
-        full_raster_ = nullptr;
-    }
+    strip_canvas_.reset();
+    full_canvas_.reset();
     layers_.clear();
+    gfx_.shutdown();
 }
 
 void HudOverlay::release_unused_buffers() {
-    if (full_raster_) {
-        BUI_raster_free(full_raster_);
-        full_raster_ = nullptr;
-    }
+    full_canvas_.reset();
     raster_ = nullptr;
     layers_.clear();
 }
@@ -609,22 +552,21 @@ void HudOverlay::draw_empty_prompt(int win_w, int win_h, const HudViewState& sta
     const float bg[4] = {1.0f, 1.0f, 1.0f, hovered_open_btn_ ? 0.16f : 0.09f};
     const float outline[4] = {1.0f, 1.0f, 1.0f, hovered_open_btn_ ? 0.30f : 0.18f};
     const float txt_col[4] = {1.0f, 1.0f, 1.0f, hovered_open_btn_ ? 0.98f : 0.90f};
-    BUI_raster_widget(raster_,
-                      static_cast<float>(open_btn_rect_.x), static_cast<float>(open_btn_rect_.y),
+    raster_->rounded_box(static_cast<float>(open_btn_rect_.x), static_cast<float>(open_btn_rect_.y),
                       static_cast<float>(open_btn_rect_.w), static_cast<float>(open_btn_rect_.h),
-                      6.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                      6.0f, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
     draw_centered_text(raster_,
                        static_cast<float>(open_btn_rect_.x), static_cast<float>(open_btn_rect_.y),
                        static_cast<float>(open_btn_rect_.w), static_cast<float>(open_btn_rect_.h),
-                       "Open Image", 10, BUI_FONT_BOLD, 13.0f, txt_col);
+                       "Open Image", 10, HUD_FONT_BOLD, 13.0f, txt_col);
 
     const char* sub = "Drop an image here or press Ctrl+O";
     const int sub_len = static_cast<int>(std::strlen(sub));
     float sub_w = 0.0f;
-    BUI_text_measure(nullptr, 0, 12.5f, sub, sub_len, &sub_w);
+    sub_w = gfx_.measure_text(0, 12.5f, sub, sub_len);
     const float sub_col[4] = {1.0f, 1.0f, 1.0f, 0.45f};
-    BUI_raster_set_font(raster_, nullptr, 0);
-    BUI_raster_text(raster_, static_cast<float>(cx) - sub_w * 0.5f,
+    raster_->set_font(0);
+    raster_->draw_text(static_cast<float>(cx) - sub_w * 0.5f,
                     static_cast<float>(open_btn_rect_.y + open_btn_rect_.h + 26),
                     sub, sub_len, 12.5f, sub_col);
 }
@@ -653,28 +595,28 @@ void HudOverlay::draw_top_buttons(int win_w, const HudViewState& state) {
             hov ? b.hover_rgb[2] : 0.0f,
             hov ? 0.85f : 0.54f,
         };
-        BUI_raster_fill_rect(raster_, static_cast<float>(b.x1), 0.0f,
+        raster_->fill_rect(static_cast<float>(b.x1), 0.0f,
                              static_cast<float>(kBtnW), static_cast<float>(kBtnH), bg);
 
         const float ix = static_cast<float>(b.x1 + (kBtnW - 10) / 2);
         const float iy = static_cast<float>((kBtnH - 10) / 2);
 
         if (b.id == TopBtn::Min) {
-            BUI_raster_fill_rect(raster_, ix, iy + 5.0f, 10.0f, 1.0f, icon_col);
+            raster_->fill_rect(ix, iy + 5.0f, 10.0f, 1.0f, icon_col);
         } else if (b.id == TopBtn::Max) {
             if (state.is_maximized || state.is_fullscreen) {
                 // Windows Restore icon (overlapping double-square, 10x10 footprint)
-                BUI_raster_frame_rect(raster_, ix, iy + 2.0f, 8.0f, 8.0f, 1.0f, icon_col);
-                BUI_raster_fill_rect(raster_, ix + 2.0f, iy, 8.0f, 1.0f, icon_col);
-                BUI_raster_fill_rect(raster_, ix + 2.0f, iy + 1.0f, 1.0f, 1.0f, icon_col);
-                BUI_raster_fill_rect(raster_, ix + 9.0f, iy + 1.0f, 1.0f, 7.0f, icon_col);
-                BUI_raster_fill_rect(raster_, ix + 8.0f, iy + 7.0f, 1.0f, 1.0f, icon_col);
+                raster_->frame_rect(ix, iy + 2.0f, 8.0f, 8.0f, 1.0f, icon_col);
+                raster_->fill_rect(ix + 2.0f, iy, 8.0f, 1.0f, icon_col);
+                raster_->fill_rect(ix + 2.0f, iy + 1.0f, 1.0f, 1.0f, icon_col);
+                raster_->fill_rect(ix + 9.0f, iy + 1.0f, 1.0f, 7.0f, icon_col);
+                raster_->fill_rect(ix + 8.0f, iy + 7.0f, 1.0f, 1.0f, icon_col);
             } else {
-                BUI_raster_frame_rect(raster_, ix, iy, 10.0f, 10.0f, 1.0f, icon_col);
+                raster_->frame_rect(ix, iy, 10.0f, 10.0f, 1.0f, icon_col);
             }
         } else if (b.id == TopBtn::Close) {
-            BUI_raster_line(raster_, ix + 0.5f, iy + 0.5f, ix + 9.5f, iy + 9.5f, 1.25f, icon_col);
-            BUI_raster_line(raster_, ix + 9.5f, iy + 0.5f, ix + 0.5f, iy + 9.5f, 1.25f, icon_col);
+            raster_->line(ix + 0.5f, iy + 0.5f, ix + 9.5f, iy + 9.5f, 1.25f, icon_col);
+            raster_->line(ix + 9.5f, iy + 0.5f, ix + 0.5f, iy + 9.5f, 1.25f, icon_col);
         }
     }
 }
@@ -692,21 +634,20 @@ void HudOverlay::draw_side_pill_rect(SideBtn id, bool is_next, const RectI& r) {
     const float outline[4] = {1.0f, 1.0f, 1.0f, hov ? 0.28f : 0.14f};
     const float icon_col[4] = {1.0f, 1.0f, 1.0f, hov ? 0.96f : 0.80f};
 
-    BUI_raster_widget(raster_,
-                      static_cast<float>(r.x), static_cast<float>(r.y),
+    raster_->rounded_box(static_cast<float>(r.x), static_cast<float>(r.y),
                       static_cast<float>(r.w), static_cast<float>(r.h),
-                      6.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                      6.0f, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
 
     const float cx = r.x + r.w * 0.5f;
     const float cy = r.y + r.h * 0.5f;
     if (!is_next) {
         // Prev chevron '<'
-        BUI_raster_line(raster_, cx + 3.0f, cy - 7.0f, cx - 3.5f, cy, 1.75f, icon_col);
-        BUI_raster_line(raster_, cx - 3.5f, cy, cx + 3.0f, cy + 7.0f, 1.75f, icon_col);
+        raster_->line(cx + 3.0f, cy - 7.0f, cx - 3.5f, cy, 1.75f, icon_col);
+        raster_->line(cx - 3.5f, cy, cx + 3.0f, cy + 7.0f, 1.75f, icon_col);
     } else {
         // Next chevron '>'
-        BUI_raster_line(raster_, cx - 3.0f, cy - 7.0f, cx + 3.5f, cy, 1.75f, icon_col);
-        BUI_raster_line(raster_, cx + 3.5f, cy, cx - 3.0f, cy + 7.0f, 1.75f, icon_col);
+        raster_->line(cx - 3.0f, cy - 7.0f, cx + 3.5f, cy, 1.75f, icon_col);
+        raster_->line(cx + 3.5f, cy, cx - 3.0f, cy + 7.0f, 1.75f, icon_col);
     }
 }
 
@@ -759,21 +700,20 @@ void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state
     const float div_col[4] = {1.0f, 1.0f, 1.0f, 0.09f};
     const float close_hov_bg[4] = {1.0f, 1.0f, 1.0f, 0.14f};
 
-    BUI_raster_widget(raster_,
-                      static_cast<float>(panel_x), static_cast<float>(panel_y),
+    raster_->rounded_box(static_cast<float>(panel_x), static_cast<float>(panel_y),
                       static_cast<float>(panel_w), static_cast<float>(panel_h),
-                      8.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                      8.0f, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
 
     // Header: Details + close button
-    BUI_raster_set_clip(raster_, panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
-    BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
-    BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
+    raster_->set_clip(panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
+    raster_->set_font(HUD_FONT_BOLD);
+    raster_->draw_text(static_cast<float>(panel_x + kPadX),
                     static_cast<float>(panel_y) + 25.0f, "Details", 7, 13.5f, white);
 
     constexpr int kCloseSz = 24;
     info_close_rect_ = {panel_x + panel_w - kPadX - kCloseSz + 4, panel_y + (kHeaderH - kCloseSz) / 2, kCloseSz, kCloseSz};
     if (hovered_info_close_) {
-        BUI_raster_round_rect(raster_, static_cast<float>(info_close_rect_.x),
+        raster_->round_rect(static_cast<float>(info_close_rect_.x),
                               static_cast<float>(info_close_rect_.y),
                               static_cast<float>(info_close_rect_.w),
                               static_cast<float>(info_close_rect_.h), 4.0f, close_hov_bg);
@@ -783,19 +723,19 @@ void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state
         const float cy = info_close_rect_.y + info_close_rect_.h * 0.5f;
         const float d = 4.0f;
         const float x_col[4] = {1.0f, 1.0f, 1.0f, hovered_info_close_ ? 0.96f : 0.68f};
-        BUI_raster_line(raster_, cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
-        BUI_raster_line(raster_, cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
+        raster_->line(cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
+        raster_->line(cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
     }
 
     // Header divider
-    BUI_raster_fill_rect(raster_, static_cast<float>(panel_x + kPadX),
+    raster_->fill_rect(static_cast<float>(panel_x + kPadX),
                          static_cast<float>(panel_y + kHeaderH - 1),
                          static_cast<float>(panel_w - kPadX * 2), 1.0f, div_col);
 
     // Clip scrollable body strictly below header
     const int body_y = panel_y + kHeaderH;
     const int body_h = std::max(0, panel_h - kHeaderH - 2);
-    BUI_raster_set_clip(raster_, panel_x + 1, body_y, panel_w - 2, body_h);
+    raster_->set_clip(panel_x + 1, body_y, panel_w - 2, body_h);
 
     constexpr int kLabelColW = 80;
     const float val_x = static_cast<float>(panel_x + kPadX + kLabelColW);
@@ -807,27 +747,27 @@ void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state
         if (sec.rows.empty()) continue;
 
         if (s > 0) {
-            BUI_raster_fill_rect(raster_, static_cast<float>(panel_x + kPadX),
+            raster_->fill_rect(static_cast<float>(panel_x + kPadX),
                                  static_cast<float>(cur_y + 3),
                                  static_cast<float>(panel_w - kPadX * 2), 1.0f, div_col);
             cur_y += kSecGap;
         }
 
-        BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
-        BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
+        raster_->set_font(HUD_FONT_BOLD);
+        raster_->draw_text(static_cast<float>(panel_x + kPadX),
                         static_cast<float>(cur_y + 15), sec.title.c_str(),
                         static_cast<int>(sec.title.size()), 10.5f, sec_col);
         cur_y += kSecTitleH;
 
-        BUI_raster_set_font(raster_, nullptr, 0);
+        raster_->set_font(0);
         for (const auto& row : sec.rows) {
             const float ty = static_cast<float>(cur_y + 14);
-            BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX), ty,
+            raster_->draw_text(static_cast<float>(panel_x + kPadX), ty,
                             row.label.c_str(), static_cast<int>(row.label.size()), 12.0f, label_col);
 
             const bool from_left = (row.label == "Folder");
-            const std::string val = fit_text_ellipsis(row.value, 12.0f, 0, val_max_w, from_left);
-            BUI_raster_text(raster_, val_x, ty, val.c_str(),
+            const std::string val = fit_text_ellipsis(gfx_, row.value, 12.0f, 0, val_max_w, from_left);
+            raster_->draw_text(val_x, ty, val.c_str(),
                             static_cast<int>(val.size()), 12.0f, white);
             cur_y += kRowH;
         }
@@ -841,12 +781,12 @@ void HudOverlay::draw_info_panel(int win_w, int win_h, const HudViewState& state
         const float t = static_cast<float>(info_scroll_y_) / static_cast<float>(info_max_scroll_);
         const float thumb_y = static_cast<float>(body_y + 6) + (track_h - thumb_h) * t;
         const float sb_col[4] = {1.0f, 1.0f, 1.0f, 0.24f};
-        BUI_raster_round_rect(raster_, static_cast<float>(panel_x + panel_w - 7), thumb_y,
+        raster_->round_rect(static_cast<float>(panel_x + panel_w - 7), thumb_y,
                               3.0f, thumb_h, 1.5f, sb_col);
     }
 
-    BUI_raster_set_font(raster_, nullptr, 0);
-    BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+    raster_->set_font(0);
+    raster_->set_clip(0, 0, 0, 0);
 }
 
 void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& state) {
@@ -877,20 +817,19 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
     const float grid_col[4] = {1.0f, 1.0f, 1.0f, 0.06f};
     constexpr float kRadius = 6.0f;
 
-    BUI_raster_widget(raster_,
-                      static_cast<float>(panel_x), static_cast<float>(panel_y),
+    raster_->rounded_box(static_cast<float>(panel_x), static_cast<float>(panel_y),
                       static_cast<float>(panel_w), static_cast<float>(panel_h),
-                      kRadius, BUI_CORNER_ALL, bg, bg, nullptr, 0.0f, nullptr);
+                      kRadius, HUD_CORNER_ALL, bg, bg, nullptr, 0.0f);
 
-    BUI_raster_set_clip(raster_, panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
-    BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
-    BUI_raster_text(raster_, static_cast<float>(panel_x + kHeaderPadX),
+    raster_->set_clip(panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
+    raster_->set_font(HUD_FONT_BOLD);
+    raster_->draw_text(static_cast<float>(panel_x + kHeaderPadX),
                     static_cast<float>(panel_y) + 21.5f, "Histogram", 9, 13.0f, white);
 
     constexpr int kCloseSz = 22;
     hist_close_rect_ = {panel_x + panel_w - kHeaderPadX - kCloseSz + 4, panel_y + (kHeaderH - kCloseSz) / 2, kCloseSz, kCloseSz};
     if (hovered_hist_close_) {
-        BUI_raster_round_rect(raster_, static_cast<float>(hist_close_rect_.x),
+        raster_->round_rect(static_cast<float>(hist_close_rect_.x),
                               static_cast<float>(hist_close_rect_.y),
                               static_cast<float>(hist_close_rect_.w),
                               static_cast<float>(hist_close_rect_.h), 4.0f, close_hov_bg);
@@ -900,11 +839,11 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
         const float cy = hist_close_rect_.y + hist_close_rect_.h * 0.5f;
         const float d = 3.8f;
         const float x_col[4] = {1.0f, 1.0f, 1.0f, hovered_hist_close_ ? 0.96f : 0.68f};
-        BUI_raster_line(raster_, cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
-        BUI_raster_line(raster_, cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
+        raster_->line(cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
+        raster_->line(cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
     }
 
-    BUI_raster_fill_rect(raster_, static_cast<float>(panel_x + 1),
+    raster_->fill_rect(static_cast<float>(panel_x + 1),
                          static_cast<float>(panel_y + kHeaderH - 1),
                          static_cast<float>(panel_w - 2), 1.0f, div_col);
 
@@ -917,7 +856,7 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
 
     for (int g = 1; g <= 3; ++g) {
         const float gx = std::floor(px0 + pw * (static_cast<float>(g) * 0.25f));
-        BUI_raster_fill_rect(raster_, gx, py0, 1.0f, ph, grid_col);
+        raster_->fill_rect(gx, py0, 1.0f, ph, grid_col);
     }
 
     const int cols = std::max(1, static_cast<int>(pw));
@@ -952,9 +891,9 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
         const float hr = std::max(0.0f, sample_col(state.histogram.r, c, cols) * ph - cut);
         const float hg = std::max(0.0f, sample_col(state.histogram.g, c, cols) * ph - cut);
         const float hb = std::max(0.0f, sample_col(state.histogram.b, c, cols) * ph - cut);
-        if (hr > 0.5f) BUI_raster_fill_rect(raster_, x, col_base - hr, 1.0f, hr, r_fill);
-        if (hg > 0.5f) BUI_raster_fill_rect(raster_, x, col_base - hg, 1.0f, hg, g_fill);
-        if (hb > 0.5f) BUI_raster_fill_rect(raster_, x, col_base - hb, 1.0f, hb, b_fill);
+        if (hr > 0.5f) raster_->fill_rect(x, col_base - hr, 1.0f, hr, r_fill);
+        if (hg > 0.5f) raster_->fill_rect(x, col_base - hg, 1.0f, hg, g_fill);
+        if (hb > 0.5f) raster_->fill_rect(x, col_base - hb, 1.0f, hb, b_fill);
     }
 
     auto draw_curve = [&](const float bins[256], const float col[4]) {
@@ -963,7 +902,7 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
         for (int c = 1; c < cols; ++c) {
             const float cx = px0 + static_cast<float>(c);
             const float cy = std::min(base_y - corner_cut(c), base_y - sample_col(bins, c, cols) * ph);
-            BUI_raster_line(raster_, prev_x, prev_y, cx, cy, 1.25f, col);
+            raster_->line(prev_x, prev_y, cx, cy, 1.25f, col);
             prev_x = cx;
             prev_y = cy;
         }
@@ -972,12 +911,11 @@ void HudOverlay::draw_histogram_panel(int win_w, int win_h, const HudViewState& 
     draw_curve(state.histogram.g, g_line);
     draw_curve(state.histogram.b, b_line);
 
-    BUI_raster_set_clip(raster_, 0, 0, 0, 0);
-    BUI_raster_widget(raster_,
-                      static_cast<float>(panel_x), static_cast<float>(panel_y),
+    raster_->set_clip(0, 0, 0, 0);
+    raster_->rounded_box(static_cast<float>(panel_x), static_cast<float>(panel_y),
                       static_cast<float>(panel_w), static_cast<float>(panel_h),
-                      kRadius, BUI_CORNER_ALL, no_fill, no_fill, outline, 1.0f, nullptr);
-    BUI_raster_set_font(raster_, nullptr, 0);
+                      kRadius, HUD_CORNER_ALL, no_fill, no_fill, outline, 1.0f);
+    raster_->set_font(0);
 }
 
 void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state) {
@@ -1040,20 +978,19 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
     const float div_col[4] = {1.0f, 1.0f, 1.0f, 0.09f};
     const float close_hov_bg[4] = {1.0f, 1.0f, 1.0f, 0.14f};
 
-    BUI_raster_widget(raster_,
-                      static_cast<float>(panel_x), static_cast<float>(panel_y),
+    raster_->rounded_box(static_cast<float>(panel_x), static_cast<float>(panel_y),
                       static_cast<float>(panel_w), static_cast<float>(panel_h),
-                      kRadius, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                      kRadius, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
 
-    BUI_raster_set_clip(raster_, panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
-    BUI_raster_set_font(raster_, nullptr, BUI_FONT_BOLD);
-    BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
+    raster_->set_clip(panel_x + 1, panel_y + 1, panel_w - 2, panel_h - 2);
+    raster_->set_font(HUD_FONT_BOLD);
+    raster_->draw_text(static_cast<float>(panel_x + kPadX),
                     static_cast<float>(panel_y) + 21.5f, "OCIO", 4, 13.0f, white);
 
     constexpr int kCloseSz = 22;
     ocio_close_rect_ = {panel_x + panel_w - kPadX - kCloseSz + 4, panel_y + (kHeaderH - kCloseSz) / 2, kCloseSz, kCloseSz};
     if (hovered_ocio_close_) {
-        BUI_raster_round_rect(raster_, static_cast<float>(ocio_close_rect_.x),
+        raster_->round_rect(static_cast<float>(ocio_close_rect_.x),
                               static_cast<float>(ocio_close_rect_.y),
                               static_cast<float>(ocio_close_rect_.w),
                               static_cast<float>(ocio_close_rect_.h), 4.0f, close_hov_bg);
@@ -1063,8 +1000,8 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
         const float cy = ocio_close_rect_.y + ocio_close_rect_.h * 0.5f;
         const float d = 3.8f;
         const float x_col[4] = {1.0f, 1.0f, 1.0f, hovered_ocio_close_ ? 0.96f : 0.68f};
-        BUI_raster_line(raster_, cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
-        BUI_raster_line(raster_, cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
+        raster_->line(cx - d, cy - d, cx + d, cy + d, 1.35f, x_col);
+        raster_->line(cx + d, cy - d, cx - d, cy + d, 1.35f, x_col);
     }
 
     // ON / OFF toggle pill in header
@@ -1085,10 +1022,9 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
             on ? 0.55f : 1.0f,
             on ? 0.55f : 0.18f
         };
-        BUI_raster_widget(raster_,
-                          static_cast<float>(ocio_toggle_rect_.x), static_cast<float>(ocio_toggle_rect_.y),
+        raster_->rounded_box(static_cast<float>(ocio_toggle_rect_.x), static_cast<float>(ocio_toggle_rect_.y),
                           static_cast<float>(ocio_toggle_rect_.w), static_cast<float>(ocio_toggle_rect_.h),
-                          4.0f, BUI_CORNER_ALL, tog_bg, tog_bg, tog_out, 1.0f, nullptr);
+                          4.0f, HUD_CORNER_ALL, tog_bg, tog_bg, tog_out, 1.0f);
         const char* tlbl = on ? "ON" : "OFF";
         const int tlen = on ? 2 : 3;
         const float tcol[4] = {1.0f, 1.0f, 1.0f, on ? 0.96f : 0.62f};
@@ -1097,18 +1033,18 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
                            static_cast<float>(ocio_toggle_rect_.y),
                            static_cast<float>(ocio_toggle_rect_.w),
                            static_cast<float>(ocio_toggle_rect_.h),
-                           tlbl, tlen, BUI_FONT_BOLD, 10.5f, tcol);
+                           tlbl, tlen, HUD_FONT_BOLD, 10.5f, tcol);
     }
 
-    BUI_raster_fill_rect(raster_, static_cast<float>(panel_x + 1),
+    raster_->fill_rect(static_cast<float>(panel_x + 1),
                          static_cast<float>(panel_y + kHeaderH - 1),
                          static_cast<float>(panel_w - 2), 1.0f, div_col);
 
     if (!state.ocio.available) {
-        BUI_raster_set_font(raster_, nullptr, 0);
-        BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
+        raster_->set_font(0);
+        raster_->draw_text(static_cast<float>(panel_x + kPadX),
                         static_cast<float>(panel_y + kHeaderH + 24), "OCIO unavailable", 16, 12.0f, label_col);
-        BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+        raster_->set_clip(0, 0, 0, 0);
         return;
     }
 
@@ -1120,24 +1056,24 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
     int cur_y = panel_y + kHeaderH + kPadTop;
 
     const bool has_popup = (active_row_idx >= 0 && active_list && !active_list->empty());
-    BUI_raster_set_font(raster_, nullptr, 0);
+    raster_->set_font(0);
     for (int i = 0; i < 3; ++i) {
         ocio_row_rects_[i] = {sel_x, cur_y, sel_w, kRowH};
         const bool expanded = (has_popup && active_row_idx == i);
         const bool hov = (hovered_ocio_row_ == i);
 
-        BUI_raster_text(raster_, static_cast<float>(panel_x + kPadX),
+        raster_->draw_text(static_cast<float>(panel_x + kPadX),
                         static_cast<float>(cur_y) + kRowH * 0.5f + 4.0f,
                         row_labels[i], static_cast<int>(std::strlen(row_labels[i])), 12.0f, label_col);
 
         const float sbg[4] = {1.0f, 1.0f, 1.0f, expanded ? 0.14f : (hov ? 0.11f : 0.06f)};
         const float sout[4] = {1.0f, 1.0f, 1.0f, expanded ? 0.28f : 0.14f};
-        BUI_raster_widget(raster_, static_cast<float>(sel_x), static_cast<float>(cur_y),
+        raster_->rounded_box(static_cast<float>(sel_x), static_cast<float>(cur_y),
                           static_cast<float>(sel_w), static_cast<float>(kRowH),
-                          4.0f, BUI_CORNER_ALL, sbg, sbg, sout, 1.0f, nullptr);
+                          4.0f, HUD_CORNER_ALL, sbg, sbg, sout, 1.0f);
 
-        const std::string disp_val = fit_text_ellipsis(row_vals[i], 11.5f, 0, static_cast<float>(sel_w - 24), false);
-        BUI_raster_text(raster_, static_cast<float>(sel_x + 8),
+        const std::string disp_val = fit_text_ellipsis(gfx_, row_vals[i], 11.5f, 0, static_cast<float>(sel_w - 24), false);
+        raster_->draw_text(static_cast<float>(sel_x + 8),
                         static_cast<float>(cur_y) + kRowH * 0.5f + 4.0f,
                         disp_val.c_str(), static_cast<int>(disp_val.size()), 11.5f, white);
 
@@ -1146,18 +1082,18 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
         const float chy = static_cast<float>(cur_y) + kRowH * 0.5f;
         const float ch_col[4] = {1.0f, 1.0f, 1.0f, 0.55f};
         if (expanded) {
-            BUI_raster_line(raster_, chx - 3.0f, chy + 1.5f, chx, chy - 1.5f, 1.25f, ch_col);
-            BUI_raster_line(raster_, chx, chy - 1.5f, chx + 3.0f, chy + 1.5f, 1.25f, ch_col);
+            raster_->line(chx - 3.0f, chy + 1.5f, chx, chy - 1.5f, 1.25f, ch_col);
+            raster_->line(chx, chy - 1.5f, chx + 3.0f, chy + 1.5f, 1.25f, ch_col);
         } else {
-            BUI_raster_line(raster_, chx - 3.0f, chy - 1.5f, chx, chy + 1.5f, 1.25f, ch_col);
-            BUI_raster_line(raster_, chx, chy + 1.5f, chx + 3.0f, chy - 1.5f, 1.25f, ch_col);
+            raster_->line(chx - 3.0f, chy - 1.5f, chx, chy + 1.5f, 1.25f, ch_col);
+            raster_->line(chx, chy + 1.5f, chx + 3.0f, chy - 1.5f, 1.25f, ch_col);
         }
 
         cur_y += kRowH + kRowGap;
     }
 
     // Release panel clip before drawing floating popup menu
-    BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+    raster_->set_clip(0, 0, 0, 0);
 
     if (has_popup) {
         ocio_list_items_ = *active_list;
@@ -1184,15 +1120,15 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
 
             // Soft drop shadow + elevated popup container
             const float shadow[4] = {0.0f, 0.0f, 0.0f, 0.45f};
-            BUI_raster_round_rect(raster_, static_cast<float>(popup_x - 2), static_cast<float>(popup_y + 2),
+            raster_->round_rect(static_cast<float>(popup_x - 2), static_cast<float>(popup_y + 2),
                                   static_cast<float>(popup_w + 4), static_cast<float>(popup_h + 4), 8.0f, shadow);
             const float lbg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
             const float lout[4] = {1.0f, 1.0f, 1.0f, 0.20f};
-            BUI_raster_widget(raster_, static_cast<float>(popup_x), static_cast<float>(popup_y),
+            raster_->rounded_box(static_cast<float>(popup_x), static_cast<float>(popup_y),
                               static_cast<float>(popup_w), static_cast<float>(popup_h),
-                              kRadius, BUI_CORNER_ALL, lbg, lbg, lout, 1.0f, nullptr);
+                              kRadius, HUD_CORNER_ALL, lbg, lbg, lout, 1.0f);
 
-            BUI_raster_set_clip(raster_, popup_x + 1, popup_y + kOcioListPadY,
+            raster_->set_clip(popup_x + 1, popup_y + kOcioListPadY,
                                 popup_w - 2, inner_h);
             const float item_max_w = static_cast<float>(popup_w - 16 - (ocio_list_max_scroll_ > 0 ? 6 : 0));
             for (int k = 0; k < static_cast<int>(ocio_list_items_.size()); ++k) {
@@ -1202,18 +1138,18 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
                 const bool is_hov = (hovered_ocio_item_ == k);
                 if (is_cur || is_hov) {
                     const float ibg[4] = {1.0f, 1.0f, 1.0f, is_cur ? 0.18f : 0.10f};
-                    BUI_raster_fill_rect(raster_, static_cast<float>(popup_x + 1), static_cast<float>(iy),
+                    raster_->fill_rect(static_cast<float>(popup_x + 1), static_cast<float>(iy),
                                          static_cast<float>(popup_w - 2), static_cast<float>(kOcioItemH), ibg);
                 }
-                const std::string item_txt = fit_text_ellipsis(ocio_list_items_[static_cast<size_t>(k)], 11.5f,
-                                                               is_cur ? BUI_FONT_BOLD : 0, item_max_w, false);
-                BUI_raster_set_font(raster_, nullptr, is_cur ? BUI_FONT_BOLD : 0);
+                const std::string item_txt = fit_text_ellipsis(gfx_, ocio_list_items_[static_cast<size_t>(k)], 11.5f,
+                                                               is_cur ? HUD_FONT_BOLD : 0, item_max_w, false);
+                raster_->set_font(is_cur ? HUD_FONT_BOLD : 0);
                 const float icol[4] = {1.0f, 1.0f, 1.0f, is_cur ? 0.98f : 0.82f};
-                BUI_raster_text(raster_, static_cast<float>(popup_x + 8),
+                raster_->draw_text(static_cast<float>(popup_x + 8),
                                 static_cast<float>(iy) + kOcioItemH * 0.5f + 4.0f,
                                 item_txt.c_str(), static_cast<int>(item_txt.size()), 11.5f, icol);
             }
-            BUI_raster_set_font(raster_, nullptr, 0);
+            raster_->set_font(0);
 
             if (ocio_list_max_scroll_ > 0 && inner_h > 20) {
                 const int track_h = inner_h - 4;
@@ -1222,14 +1158,14 @@ void HudOverlay::draw_ocio_panel(int win_w, int win_h, const HudViewState& state
                 const float t = static_cast<float>(ocio_list_scroll_) / static_cast<float>(ocio_list_max_scroll_);
                 const float thumb_y = static_cast<float>(popup_y + kOcioListPadY + 2) + (track_h - thumb_h) * t;
                 const float sb_col[4] = {1.0f, 1.0f, 1.0f, 0.28f};
-                BUI_raster_round_rect(raster_, static_cast<float>(popup_x + popup_w - 6),
+                raster_->round_rect(static_cast<float>(popup_x + popup_w - 6),
                                       thumb_y, 3.0f, thumb_h, 1.5f, sb_col);
             }
-            BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+            raster_->set_clip(0, 0, 0, 0);
         }
     }
 
-    BUI_raster_set_font(raster_, nullptr, 0);
+    raster_->set_font(0);
 }
 
 void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state) {
@@ -1239,7 +1175,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
 
     // Dark mpv-style translucent bottom overlay
     const float bar_bg[4] = {0.0f, 0.0f, 0.0f, 0.64f};
-    BUI_raster_fill_rect(raster_, static_cast<float>(L.bar.x), static_cast<float>(L.bar.y),
+    raster_->fill_rect(static_cast<float>(L.bar.x), static_cast<float>(L.bar.y),
                          static_cast<float>(L.bar.w), static_cast<float>(L.bar.h), bar_bg);
 
     const float white[4] = {1.0f, 1.0f, 1.0f, 0.94f};
@@ -1248,7 +1184,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
 
     // --- Left: File name + metadata (Format | Bit depth | Dimensions | File size) ---
     if (!state.filename.empty() && L.filename_area.w > 24) {
-        BUI_raster_set_font(raster_, nullptr, 0);
+        raster_->set_font(0);
         const float bar_mid_y = static_cast<float>(L.bar.y) + kBarH * 0.5f;
         const float fn_font_sz = 13.5f;
         const float meta_font_sz = 12.5f;
@@ -1272,10 +1208,10 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
             }
         }
 
-        auto measure_w = [](const std::string& s, float sz) -> float {
+        auto measure_w = [this](const std::string& s, float sz) -> float {
             if (s.empty()) return 0.0f;
             float w = 0.0f;
-            BUI_text_measure(nullptr, 0, sz, s.c_str(), static_cast<int>(s.size()), &w);
+            w = gfx_.measure_text(0, sz, s.c_str(), static_cast<int>(s.size()));
             return w;
         };
 
@@ -1320,7 +1256,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
 
         const float fn_max_w = std::min(fn_full_w, std::max(0.0f, avail_w - fit_meta_w));
         const std::string fn_display = (fn_full_w > fn_max_w + 0.5f)
-                                           ? fit_text_ellipsis(state.filename, fn_font_sz, 0, fn_max_w, false)
+                                           ? fit_text_ellipsis(gfx_, state.filename, fn_font_sz, 0, fn_max_w, false)
                                            : state.filename;
         const float fn_actual_w = std::min(fn_max_w, measure_w(fn_display, fn_font_sz));
 
@@ -1330,16 +1266,16 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const bool fn_hov = (hovered_bottom_btn_ == BottomBtn::Filename);
         if (info_open_ || fn_hov) {
             const float fn_bg[4] = {1.0f, 1.0f, 1.0f, fn_hov ? 0.14f : 0.10f};
-            BUI_raster_round_rect(raster_, static_cast<float>(filename_btn_rect_.x),
+            raster_->round_rect(static_cast<float>(filename_btn_rect_.x),
                                   static_cast<float>(filename_btn_rect_.y),
                                   static_cast<float>(filename_btn_rect_.w),
                                   static_cast<float>(filename_btn_rect_.h), 4.0f, fn_bg);
         }
 
         // Draw filename
-        BUI_raster_set_clip(raster_, L.filename_area.x, L.filename_area.y,
+        raster_->set_clip(L.filename_area.x, L.filename_area.y,
                             L.filename_area.w, L.filename_area.h);
-        BUI_raster_text(raster_, static_cast<float>(L.filename_area.x), fn_text_y,
+        raster_->draw_text(static_cast<float>(L.filename_area.x), fn_text_y,
                         fn_display.c_str(), static_cast<int>(fn_display.size()), fn_font_sz, white);
 
         if (show_fmt || show_depth || show_dim || show_size) {
@@ -1349,14 +1285,14 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
 
             auto draw_sep = [&]() {
                 cur_x += kSepPad;
-                BUI_raster_fill_rect(raster_, std::floor(cur_x), sep_y, kSepW, 14.0f, sep_col);
+                raster_->fill_rect(std::floor(cur_x), sep_y, kSepW, 14.0f, sep_col);
                 cur_x += kSepW + kSepPad;
             };
 
             // Format (e.g. JPG, PNG, EXR, AVIF)
             if (show_fmt) {
                 draw_sep();
-                BUI_raster_text(raster_, cur_x, meta_text_y,
+                raster_->draw_text(cur_x, meta_text_y,
                                 fmt_str.c_str(), static_cast<int>(fmt_str.size()), meta_font_sz, white_dim);
                 cur_x += fmt_w;
             }
@@ -1364,7 +1300,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
             // Bit depth (e.g. 8-bit, 10-bit, 16-bit, 16F, 32F)
             if (show_depth) {
                 draw_sep();
-                BUI_raster_text(raster_, cur_x, meta_text_y,
+                raster_->draw_text(cur_x, meta_text_y,
                                 depth_str.c_str(), static_cast<int>(depth_str.size()), meta_font_sz, white_dim);
                 cur_x += depth_w;
             }
@@ -1373,14 +1309,14 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
             if (show_dim) {
                 draw_sep();
                 const float ix = std::floor(cur_x);
-                BUI_raster_widget(raster_, ix, icon_y, 13.0f, 13.0f, 2.0f, BUI_CORNER_ALL,
-                                  no_fill, no_fill, white_dim, 1.2f, nullptr);
-                BUI_raster_widget(raster_, ix + 4.0f, icon_y + 4.0f, 9.0f, 9.0f, 1.5f, BUI_CORNER_ALL,
-                                  no_fill, no_fill, white_dim, 1.2f, nullptr);
-                BUI_raster_widget(raster_, ix + 8.0f, icon_y + 8.0f, 5.0f, 5.0f, 1.0f, BUI_CORNER_ALL,
-                                  no_fill, no_fill, white_dim, 1.2f, nullptr);
+                raster_->rounded_box(ix, icon_y, 13.0f, 13.0f, 2.0f, HUD_CORNER_ALL,
+                                  no_fill, no_fill, white_dim, 1.2f);
+                raster_->rounded_box(ix + 4.0f, icon_y + 4.0f, 9.0f, 9.0f, 1.5f, HUD_CORNER_ALL,
+                                  no_fill, no_fill, white_dim, 1.2f);
+                raster_->rounded_box(ix + 8.0f, icon_y + 8.0f, 5.0f, 5.0f, 1.0f, HUD_CORNER_ALL,
+                                  no_fill, no_fill, white_dim, 1.2f);
                 cur_x += kIconSz + kIconGap;
-                BUI_raster_text(raster_, cur_x, meta_text_y,
+                raster_->draw_text(cur_x, meta_text_y,
                                 dim_str.c_str(), static_cast<int>(dim_str.size()), meta_font_sz, white_dim);
                 cur_x += dim_w;
             }
@@ -1392,27 +1328,27 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
                 const float iy = icon_y;
                 const float st = 1.2f;
                 // Outer chamfered floppy outline
-                BUI_raster_fill_rect(raster_, ix, iy, 9.5f, st, white_dim);                // top
-                BUI_raster_fill_rect(raster_, ix, iy, st, 13.0f, white_dim);               // left
-                BUI_raster_fill_rect(raster_, ix, iy + 13.0f - st, 13.0f, st, white_dim);  // bottom
-                BUI_raster_fill_rect(raster_, ix + 13.0f - st, iy + 3.5f, st, 9.5f, white_dim); // right
-                BUI_raster_line(raster_, ix + 9.2f, iy + 0.5f, ix + 12.5f, iy + 3.8f, 1.25f, white_dim);
+                raster_->fill_rect(ix, iy, 9.5f, st, white_dim);                // top
+                raster_->fill_rect(ix, iy, st, 13.0f, white_dim);               // left
+                raster_->fill_rect(ix, iy + 13.0f - st, 13.0f, st, white_dim);  // bottom
+                raster_->fill_rect(ix + 13.0f - st, iy + 3.5f, st, 9.5f, white_dim); // right
+                raster_->line(ix + 9.2f, iy + 0.5f, ix + 12.5f, iy + 3.8f, 1.25f, white_dim);
                 // Top shutter
-                BUI_raster_fill_rect(raster_, ix + 3.0f, iy, st, 4.5f, white_dim);
-                BUI_raster_fill_rect(raster_, ix + 8.0f, iy, st, 4.5f, white_dim);
-                BUI_raster_fill_rect(raster_, ix + 3.0f, iy + 4.0f, 6.2f, st, white_dim);
-                BUI_raster_fill_rect(raster_, ix + 6.2f, iy + 1.5f, st, 2.0f, white_dim);
+                raster_->fill_rect(ix + 3.0f, iy, st, 4.5f, white_dim);
+                raster_->fill_rect(ix + 8.0f, iy, st, 4.5f, white_dim);
+                raster_->fill_rect(ix + 3.0f, iy + 4.0f, 6.2f, st, white_dim);
+                raster_->fill_rect(ix + 6.2f, iy + 1.5f, st, 2.0f, white_dim);
                 // Bottom label
-                BUI_raster_fill_rect(raster_, ix + 3.0f, iy + 7.5f, 7.0f, st, white_dim);
-                BUI_raster_fill_rect(raster_, ix + 3.0f, iy + 7.5f, st, 5.0f, white_dim);
-                BUI_raster_fill_rect(raster_, ix + 9.0f, iy + 7.5f, st, 5.0f, white_dim);
+                raster_->fill_rect(ix + 3.0f, iy + 7.5f, 7.0f, st, white_dim);
+                raster_->fill_rect(ix + 3.0f, iy + 7.5f, st, 5.0f, white_dim);
+                raster_->fill_rect(ix + 9.0f, iy + 7.5f, st, 5.0f, white_dim);
                 cur_x += kIconSz + kIconGap;
-                BUI_raster_text(raster_, cur_x, meta_text_y,
+                raster_->draw_text(cur_x, meta_text_y,
                                 size_str.c_str(), static_cast<int>(size_str.size()), meta_font_sz, white_dim);
             }
         }
 
-        BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+        raster_->set_clip(0, 0, 0, 0);
     }
 
     // --- Right: OCIO toggle button ---
@@ -1421,11 +1357,11 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const bool hov = (hovered_bottom_btn_ == BottomBtn::Ocio);
         if (ocio_open_ || hov) {
             const float obg[4] = {1.0f, 1.0f, 1.0f, hov ? 0.14f : 0.10f};
-            BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+            raster_->round_rect(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, obg);
         }
         const bool active = state.ocio.enabled;
-        const int flags = BUI_FONT_BOLD;
+        const int flags = HUD_FONT_BOLD;
         const float fsz = 11.5f;
         const float x_off = active ? 3.0f : 0.0f;
         draw_centered_text(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
@@ -1433,10 +1369,10 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
                            "OCIO", 4, flags, fsz, (ocio_open_ || hov || active) ? white : white_dim, x_off);
         if (active) {
             float tw = 0.0f;
-            BUI_text_measure(nullptr, flags, fsz, "OCIO", 4, &tw);
+            tw = gfx_.measure_text(flags, fsz, "OCIO", 4);
             const float tx = r.x + (r.w - tw) * 0.5f + x_off;
             const float dot_col[4] = {0.28f, 0.88f, 0.50f, 0.95f};
-            BUI_raster_round_rect(raster_, tx - 7.0f, r.y + r.h * 0.5f - 2.0f, 4.0f, 4.0f, 2.0f, dot_col);
+            raster_->round_rect(tx - 7.0f, r.y + r.h * 0.5f - 2.0f, 4.0f, 4.0f, 2.0f, dot_col);
         }
     }
 
@@ -1446,7 +1382,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const bool hov = (hovered_bottom_btn_ == BottomBtn::Histogram);
         if (hist_open_ || hov) {
             const float hbg[4] = {1.0f, 1.0f, 1.0f, hov ? 0.14f : 0.10f};
-            BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+            raster_->round_rect(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, hbg);
         }
         const float* col = (hist_open_ || hov) ? white : white_dim;
@@ -1456,11 +1392,11 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const float by = std::floor(r.y + (r.h - ih) * 0.5f);
         const float base = by + ih;
         // Baseline + 5-bar histogram silhouette
-        BUI_raster_fill_rect(raster_, bx, base - 1.25f, iw, 1.25f, col);
+        raster_->fill_rect(bx, base - 1.25f, iw, 1.25f, col);
         const float heights[5] = {4.0f, 9.0f, 12.0f, 7.0f, 5.0f};
         for (int i = 0; i < 5; ++i) {
             const float x = bx + 1.0f + i * 3.0f;
-            BUI_raster_fill_rect(raster_, x, base - heights[i], 2.0f, heights[i] - 1.0f, col);
+            raster_->fill_rect(x, base - heights[i], 2.0f, heights[i] - 1.0f, col);
         }
     }
 
@@ -1475,10 +1411,9 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const float active_text[4] = {1.0f, 1.0f, 1.0f, 0.96f};
         const float divider[4] = {1.0f, 1.0f, 1.0f, 0.12f};
 
-        BUI_raster_widget(raster_,
-                          static_cast<float>(L.ch_group.x), static_cast<float>(L.ch_group.y),
+        raster_->rounded_box(static_cast<float>(L.ch_group.x), static_cast<float>(L.ch_group.y),
                           static_cast<float>(L.ch_group.w), static_cast<float>(L.ch_group.h),
-                          4.0f, BUI_CORNER_ALL, pill_bg, pill_bg, pill_outline, 1.0f, nullptr);
+                          4.0f, HUD_CORNER_ALL, pill_bg, pill_bg, pill_outline, 1.0f);
 
         static constexpr const char* kLabels[5] = {"RGB", "R", "G", "B", "A"};
         static constexpr ChannelMode kModes[5] = {
@@ -1494,37 +1429,35 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
             const bool hov = (hovered_bottom_btn_ == kBtns[i]);
 
             int corners = 0;
-            if (i == 0) corners = BUI_CORNER_TOP_LEFT | BUI_CORNER_BOTTOM_LEFT;
-            if (i == 4) corners = BUI_CORNER_TOP_RIGHT | BUI_CORNER_BOTTOM_RIGHT;
+            if (i == 0) corners = HUD_CORNER_TOP_LEFT | HUD_CORNER_BOTTOM_LEFT;
+            if (i == 4) corners = HUD_CORNER_TOP_RIGHT | HUD_CORNER_BOTTOM_RIGHT;
 
             if (active) {
-                BUI_raster_widget(raster_,
-                                  static_cast<float>(r.x), static_cast<float>(r.y),
+                raster_->rounded_box(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h),
-                                  4.0f, corners, active_bg, active_bg, active_outline, 1.0f, nullptr);
+                                  4.0f, corners, active_bg, active_bg, active_outline, 1.0f);
             } else if (hov) {
-                BUI_raster_widget(raster_,
-                                  static_cast<float>(r.x), static_cast<float>(r.y),
+                raster_->rounded_box(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h),
-                                  4.0f, corners, seg_hover_bg, seg_hover_bg, nullptr, 0.0f, nullptr);
+                                  4.0f, corners, seg_hover_bg, seg_hover_bg, nullptr, 0.0f);
             }
 
             if (i > 0 && !active && state.channel != kModes[i - 1]) {
-                BUI_raster_fill_rect(raster_, static_cast<float>(r.x),
+                raster_->fill_rect(static_cast<float>(r.x),
                                      static_cast<float>(r.y + 6), 1.0f,
                                      static_cast<float>(r.h - 12), divider);
             }
 
             const char* lbl = kLabels[i];
             const int len = static_cast<int>(std::strlen(lbl));
-            const int font_flags = active ? BUI_FONT_BOLD : 0;
+            const int font_flags = active ? HUD_FONT_BOLD : 0;
             const float font_sz = 11.5f;
             draw_centered_text(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
                                static_cast<float>(r.w), static_cast<float>(r.h),
                                lbl, len, font_flags, font_sz,
                                active ? active_text : (hov ? white : inactive_text));
         }
-        BUI_raster_set_font(raster_, nullptr, 0);
+        raster_->set_font(0);
     }
 
     // --- Right: Window Follow Image Size toggle button ---
@@ -1535,9 +1468,9 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         if (active || hov) {
             const float fbg[4] = {1.0f, 1.0f, 1.0f, hov ? 0.16f : 0.11f};
             const float fout[4] = {1.0f, 1.0f, 1.0f, active ? 0.24f : 0.0f};
-            BUI_raster_widget(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+            raster_->rounded_box(static_cast<float>(r.x), static_cast<float>(r.y),
                               static_cast<float>(r.w), static_cast<float>(r.h),
-                              4.0f, BUI_CORNER_ALL, fbg, fbg, active ? fout : nullptr, active ? 1.0f : 0.0f, nullptr);
+                              4.0f, HUD_CORNER_ALL, fbg, fbg, active ? fout : nullptr, active ? 1.0f : 0.0f);
         }
 
         const float* col = (active || hov) ? white : white_dim;
@@ -1547,15 +1480,15 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const float fx = std::floor(r.x + (r.w - bw) * 0.5f);
         const float fy = std::floor(r.y + (r.h - bh) * 0.5f);
         // Outer frame (17x14) + diagonal two-way resize arrow inside
-        BUI_raster_widget(raster_, fx, fy, bw, bh, 2.0f, BUI_CORNER_ALL,
-                          no_fill, no_fill, col, 1.25f, nullptr);
+        raster_->rounded_box(fx, fy, bw, bh, 2.0f, HUD_CORNER_ALL,
+                          no_fill, no_fill, col, 1.25f);
         const float x0 = fx + 4.2f, y0 = fy + 3.6f;
         const float x1 = fx + bw - 4.2f, y1 = fy + bh - 3.6f;
-        BUI_raster_line(raster_, x0, y0, x1, y1, 1.25f, col);
-        BUI_raster_line(raster_, x0, y0, x0 + 3.4f, y0, 1.25f, col);
-        BUI_raster_line(raster_, x0, y0, x0, y0 + 3.4f, 1.25f, col);
-        BUI_raster_line(raster_, x1, y1, x1 - 3.4f, y1, 1.25f, col);
-        BUI_raster_line(raster_, x1, y1, x1, y1 - 3.4f, 1.25f, col);
+        raster_->line(x0, y0, x1, y1, 1.25f, col);
+        raster_->line(x0, y0, x0 + 3.4f, y0, 1.25f, col);
+        raster_->line(x0, y0, x0, y0 + 3.4f, 1.25f, col);
+        raster_->line(x1, y1, x1 - 3.4f, y1, 1.25f, col);
+        raster_->line(x1, y1, x1, y1 - 3.4f, 1.25f, col);
     }
 
     // --- Right: Fit Window to Image button ---
@@ -1563,7 +1496,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const RectI& r = L.fit_win_btn;
         const bool hov = (hovered_bottom_btn_ == BottomBtn::FitWindow);
         if (hov) {
-            BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+            raster_->round_rect(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, hover_bg);
         }
 
@@ -1574,10 +1507,10 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const float wx = std::floor(r.x + (r.w - bw) * 0.5f);
         const float wy = std::floor(r.y + (r.h - bh) * 0.5f);
         // Window frame (17x14) with top titlebar line and tightly fitted inner image rect
-        BUI_raster_widget(raster_, wx, wy, bw, bh, 2.0f, BUI_CORNER_ALL,
-                          no_fill, no_fill, col, 1.25f, nullptr);
-        BUI_raster_fill_rect(raster_, wx + 1.0f, wy + 3.5f, bw - 2.0f, 1.1f, col);
-        BUI_raster_round_rect(raster_, wx + 2.5f, wy + 5.75f, bw - 5.0f, bh - 8.25f, 1.0f, col);
+        raster_->rounded_box(wx, wy, bw, bh, 2.0f, HUD_CORNER_ALL,
+                          no_fill, no_fill, col, 1.25f);
+        raster_->fill_rect(wx + 1.0f, wy + 3.5f, bw - 2.0f, 1.1f, col);
+        raster_->round_rect(wx + 2.5f, wy + 5.75f, bw - 5.0f, bh - 8.25f, 1.0f, col);
     }
 
     // --- Right: Fullscreen button (mpv 4-corner bracket icon) ---
@@ -1585,7 +1518,7 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         const RectI& r = L.fs_btn;
         const bool hov = (hovered_bottom_btn_ == BottomBtn::Fullscreen);
         if (hov) {
-            BUI_raster_round_rect(raster_, static_cast<float>(r.x), static_cast<float>(r.y),
+            raster_->round_rect(static_cast<float>(r.x), static_cast<float>(r.y),
                                   static_cast<float>(r.w), static_cast<float>(r.h), 4.0f, hover_bg);
         }
 
@@ -1599,17 +1532,17 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
         if (!state.is_fullscreen) {
             // Expand corners (outward, 17x17)
             // Top-left
-            BUI_raster_fill_rect(raster_, fx, fy, arm, t, col);
-            BUI_raster_fill_rect(raster_, fx, fy, t, arm, col);
+            raster_->fill_rect(fx, fy, arm, t, col);
+            raster_->fill_rect(fx, fy, t, arm, col);
             // Top-right
-            BUI_raster_fill_rect(raster_, fx + sz - arm, fy, arm, t, col);
-            BUI_raster_fill_rect(raster_, fx + sz - t, fy, t, arm, col);
+            raster_->fill_rect(fx + sz - arm, fy, arm, t, col);
+            raster_->fill_rect(fx + sz - t, fy, t, arm, col);
             // Bottom-left
-            BUI_raster_fill_rect(raster_, fx, fy + sz - t, arm, t, col);
-            BUI_raster_fill_rect(raster_, fx, fy + sz - arm, t, arm, col);
+            raster_->fill_rect(fx, fy + sz - t, arm, t, col);
+            raster_->fill_rect(fx, fy + sz - arm, t, arm, col);
             // Bottom-right
-            BUI_raster_fill_rect(raster_, fx + sz - arm, fy + sz - t, arm, t, col);
-            BUI_raster_fill_rect(raster_, fx + sz - t, fy + sz - arm, t, arm, col);
+            raster_->fill_rect(fx + sz - arm, fy + sz - t, arm, t, col);
+            raster_->fill_rect(fx + sz - t, fy + sz - arm, t, arm, col);
         } else {
             // Collapse corners (inward, 17x17)
             const float x_in_l = fx + arm - t;
@@ -1617,17 +1550,17 @@ void HudOverlay::draw_bottom_bar(int win_w, int win_h, const HudViewState& state
             const float y_in_t = fy + arm - t;
             const float y_in_b = fy + sz - arm;
             // Top-left pointing in
-            BUI_raster_fill_rect(raster_, fx, y_in_t, arm, t, col);
-            BUI_raster_fill_rect(raster_, x_in_l, fy, t, arm, col);
+            raster_->fill_rect(fx, y_in_t, arm, t, col);
+            raster_->fill_rect(x_in_l, fy, t, arm, col);
             // Top-right pointing in
-            BUI_raster_fill_rect(raster_, x_in_r, y_in_t, arm, t, col);
-            BUI_raster_fill_rect(raster_, x_in_r, fy, t, arm, col);
+            raster_->fill_rect(x_in_r, y_in_t, arm, t, col);
+            raster_->fill_rect(x_in_r, fy, t, arm, col);
             // Bottom-left pointing in
-            BUI_raster_fill_rect(raster_, fx, y_in_b, arm, t, col);
-            BUI_raster_fill_rect(raster_, x_in_l, y_in_b, t, arm, col);
+            raster_->fill_rect(fx, y_in_b, arm, t, col);
+            raster_->fill_rect(x_in_l, y_in_b, t, arm, col);
             // Bottom-right pointing in
-            BUI_raster_fill_rect(raster_, x_in_r, y_in_b, arm, t, col);
-            BUI_raster_fill_rect(raster_, x_in_r, y_in_b, t, arm, col);
+            raster_->fill_rect(x_in_r, y_in_b, arm, t, col);
+            raster_->fill_rect(x_in_r, y_in_b, t, arm, col);
         }
     }
 }
@@ -1739,7 +1672,7 @@ bool HudOverlay::compute_tooltip_layout(int win_w, int win_h, const HudViewState
     const int len = static_cast<int>(std::strlen(text));
     const float font_sz = 11.5f;
     float tw = 0.0f;
-    BUI_text_measure(nullptr, 0, font_sz, text, len, &tw);
+    tw = gfx_.measure_text(0, font_sz, text, len);
     const int tip_w = static_cast<int>(std::ceil(tw)) + 16;
     constexpr int tip_h = 24;
     constexpr int gap = 7;
@@ -1778,13 +1711,13 @@ void HudOverlay::draw_tooltip(int win_w, int win_h, const HudViewState& state) {
 
     const int len = static_cast<int>(std::strlen(text));
     constexpr float font_sz = 11.5f;
-    BUI_raster_set_clip(raster_, 0, 0, 0, 0);
+    raster_->set_clip(0, 0, 0, 0);
     const float bg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
     const float outline[4] = {1.0f, 1.0f, 1.0f, 0.18f};
     const float fg[4] = {1.0f, 1.0f, 1.0f, 0.92f};
-    BUI_raster_widget(raster_, static_cast<float>(tx), static_cast<float>(ty),
+    raster_->rounded_box(static_cast<float>(tx), static_cast<float>(ty),
                       static_cast<float>(tip_w), static_cast<float>(tip_h),
-                      5.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                      5.0f, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
     draw_centered_text(raster_, static_cast<float>(tx), static_cast<float>(ty),
                        static_cast<float>(tip_w), static_cast<float>(tip_h),
                        text, len, 0, font_sz, fg);
@@ -1804,13 +1737,12 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
     const bool need_full = state.has_image && (info_open_ || hist_open_ || ocio_open_);
 
     if (need_full) {
-        if (!full_raster_) {
-            full_raster_ = BUI_raster_create(win_w, win_h);
-            BUI_raster_set_alpha(full_raster_, 1);
+        if (!full_canvas_) {
+            full_canvas_ = std::make_unique<HudCanvas>(&gfx_);
         }
-        raster_ = full_raster_;
-        BUI_raster_begin_frame(raster_, win_w, win_h);
-        BUI_raster_clear(raster_, 0, 0, win_w, win_h);
+        raster_ = full_canvas_.get();
+        if (!raster_->begin_frame(win_w, win_h)) return false;
+        raster_->clear();
 
         draw_empty_prompt(win_w, win_h, state);
         draw_side_buttons(win_w, win_h);
@@ -1821,9 +1753,9 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
         draw_top_buttons(win_w, state);
         draw_tooltip(win_w, win_h, state);
 
-        BUI_raster_end_frame(raster_);
+        raster_->end_frame();
 
-        if (const uint32_t* px = BUI_raster_pixels(raster_)) {
+        if (const uint32_t* px = raster_->pixels()) {
             HudLayer layer{};
             layer.x = 0;
             layer.y = 0;
@@ -1835,11 +1767,8 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
         return !layers_.empty();
     }
 
-    // Fast low-memory strip path: free full-window rasterizer and render only the small active HUD strips.
-    if (full_raster_) {
-        BUI_raster_free(full_raster_);
-        full_raster_ = nullptr;
-    }
+    // Fast low-memory strip path: free full-window canvas and render only the small active HUD strips.
+    full_canvas_.reset();
     info_panel_rect_ = {};
     info_close_rect_ = {};
     hist_panel_rect_ = {};
@@ -1852,16 +1781,15 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
 
     auto render_strip = [&](int sx, int sy, int sw, int sh, auto&& draw_fn) {
         if (sw <= 0 || sh <= 0) return;
-        if (!strip_raster_) {
-            strip_raster_ = BUI_raster_create(sw, sh);
-            BUI_raster_set_alpha(strip_raster_, 1);
+        if (!strip_canvas_) {
+            strip_canvas_ = std::make_unique<HudCanvas>(&gfx_);
         }
-        raster_ = strip_raster_;
-        BUI_raster_begin_frame(raster_, sw, sh);
-        BUI_raster_clear(raster_, 0, 0, sw, sh);
+        raster_ = strip_canvas_.get();
+        if (!raster_->begin_frame(sw, sh)) return;
+        raster_->clear();
         draw_fn();
-        BUI_raster_end_frame(raster_);
-        if (const uint32_t* px = BUI_raster_pixels(raster_)) {
+        raster_->end_frame();
+        if (const uint32_t* px = raster_->pixels()) {
             HudLayer layer{};
             layer.x = sx;
             layer.y = sy;
@@ -1944,9 +1872,9 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
                 const float bg[4] = {0.08f, 0.08f, 0.095f, 0.96f};
                 const float outline[4] = {1.0f, 1.0f, 1.0f, 0.18f};
                 const float fg[4] = {1.0f, 1.0f, 1.0f, 0.92f};
-                BUI_raster_widget(raster_, static_cast<float>(pad), static_cast<float>(pad),
+                raster_->rounded_box(static_cast<float>(pad), static_cast<float>(pad),
                                   static_cast<float>(tw), static_cast<float>(th),
-                                  5.0f, BUI_CORNER_ALL, bg, bg, outline, 1.0f, nullptr);
+                                  5.0f, HUD_CORNER_ALL, bg, bg, outline, 1.0f);
                 draw_centered_text(raster_, static_cast<float>(pad), static_cast<float>(pad),
                                    static_cast<float>(tw), static_cast<float>(th),
                                    tip_text, len, 0, font_sz, fg);
@@ -1958,7 +1886,7 @@ bool HudOverlay::render(int win_w, int win_h, const HudViewState& state) {
 }
 
 const uint32_t* HudOverlay::pixels() const {
-    return raster_ ? BUI_raster_pixels(raster_) : nullptr;
+    return raster_ ? raster_->pixels() : nullptr;
 }
 
 } // namespace viewexer

@@ -5,35 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# --- Lean BUI (bui::kit) subproject ---
-set(BUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_LUA_BINDINGS OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_QT_BACKEND OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_CSHARP_BINDINGS OFF CACHE BOOL "" FORCE)
-set(BUI_BUILD_IMGUI OFF CACHE BOOL "" FORCE)
-set(BUI_GPU OFF CACHE BOOL "" FORCE)
-set(BUI_VIDEO OFF CACHE BOOL "" FORCE)
-set(BUI_SHELL OFF CACHE BOOL "" FORCE)
-set(BUI_FILEBROWSER OFF CACHE BOOL "" FORCE)
-set(BUI_A11Y OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_PNG OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_GIF OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_BMP OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_TGA OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_QOI OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_JPEG OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_WEBP OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_HDR OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_PNM OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_TIFF OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_EXR OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_AVIF OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_JXL OFF CACHE BOOL "" FORCE)
-set(BUI_IMAGE_HEIC OFF CACHE BOOL "" FORCE)
-
-add_subdirectory(third_party/bui EXCLUDE_FROM_ALL)
+# HUD rendering uses native Windows Direct2D + DirectWrite + WIC (no BUI dependency).
 
 # --- vcpkg dependencies ---
 find_package(TIFF REQUIRED)
@@ -100,6 +72,7 @@ add_executable(viewexer WIN32
     src/color_manager.cpp
     src/preloader.cpp
     src/hud.cpp
+    src/hud_canvas.cpp
     src/viewexer.rc
     "${SHADER_OUT_DIR}/quad_vs_bc.h"
     "${SHADER_OUT_DIR}/image_ps_bc.h"
@@ -109,7 +82,6 @@ add_executable(viewexer WIN32
 target_include_directories(viewexer PRIVATE
     src
     "${SHADER_OUT_DIR}"
-    third_party/bui/kit/extern/nanosvg
     ${STB_INCLUDE_DIRS}
 )
 
@@ -137,7 +109,6 @@ if(MSVC)
 endif()
 
 target_link_libraries(viewexer PRIVATE
-    bui::kit
     TIFF::TIFF
     JPEG::JPEG
     WebP::webp
@@ -150,6 +121,8 @@ target_link_libraries(viewexer PRIVATE
     ${JXL_THREADS_LIB}
     delayimp
     d3d11
+    d2d1
+    dwrite
     dxgi
     d3dcompiler
     dwmapi
@@ -172,6 +145,12 @@ if(VIEWEXER_HAS_RESVG)
     add_custom_command(TARGET viewexer POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer>/resvg.dll"
     )
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bui/kit/extern/nanosvg")
+    target_sources(viewexer PRIVATE
+        third_party/bui/kit/extern/nanosvg/blender_nanosvg.c
+        third_party/bui/kit/extern/nanosvg/blender_raster.c
+    )
+    target_include_directories(viewexer PRIVATE third_party/bui/kit/extern/nanosvg)
 endif()
 if(VIEWEXER_HAS_IMAGE_PNG)
     target_include_directories(viewexer PRIVATE "${IMAGE_PNG_INCLUDE_DIR}")
@@ -193,12 +172,9 @@ add_executable(viewexer_engine_test
     src/re_tex.cpp
     src/color_manager.cpp
     src/preloader.cpp
-    third_party/bui/kit/extern/nanosvg/blender_nanosvg.c
-    third_party/bui/kit/extern/nanosvg/blender_raster.c
 )
 target_include_directories(viewexer_engine_test PRIVATE
     src
-    third_party/bui/kit/extern/nanosvg
     ${STB_INCLUDE_DIRS}
 )
 target_compile_definitions(viewexer_engine_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
@@ -227,6 +203,12 @@ if(VIEWEXER_HAS_RESVG)
     add_custom_command(TARGET viewexer_engine_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RESVG_DLL}" "$<TARGET_FILE_DIR:viewexer_engine_test>/resvg.dll"
     )
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bui/kit/extern/nanosvg")
+    target_sources(viewexer_engine_test PRIVATE
+        third_party/bui/kit/extern/nanosvg/blender_nanosvg.c
+        third_party/bui/kit/extern/nanosvg/blender_raster.c
+    )
+    target_include_directories(viewexer_engine_test PRIVATE third_party/bui/kit/extern/nanosvg)
 endif()
 if(VIEWEXER_HAS_IMAGE_PNG)
     target_include_directories(viewexer_engine_test PRIVATE "${IMAGE_PNG_INCLUDE_DIR}")
